@@ -39,11 +39,11 @@
 #endif
 
 static const wchar_t* kAppName = L"LuckyUninstaller";
-static const wchar_t* kVersion = L"0.1.2";
+static const wchar_t* kVersion = L"0.1.3";
 
 struct App {
     std::wstring name, version, publisher, installDir, uninstallString, modifyPath;
-    std::wstring displayIcon, installDate, regFullPath, keyName, packageFullName;
+    std::wstring displayIcon, installDate, regFullPath, keyName, packageFullName, packageFamilyName;
     HKEY root = nullptr;
     REGSAM view = 0;
     unsigned long long sizeKB = 0;
@@ -527,6 +527,12 @@ static void EnumerateStore(std::vector<App>& out) {
             App app;
             app.isStore = true;
             app.packageFullName = name;
+            app.packageFamilyName = RegStr(subkey, L"PackageFamilyName");
+            if (app.packageFamilyName.empty()) {
+                size_t last = name.rfind(L'_');
+                if (last != std::wstring::npos && last + 1 < name.size())
+                    app.packageFamilyName = identity + L"_" + name.substr(last + 1);
+            }
             app.installDir = RegStr(subkey, L"PackageRootFolder");
             if (Lower(app.installDir).find(L"\\systemapps\\") != std::wstring::npos) {
                 RegCloseKey(subkey);
@@ -921,15 +927,115 @@ static bool AppStillInstalled(const App& app) {
     return ok;
 }
 static void ScanAndShowLeftovers(const std::vector<App>& apps);
+struct WaitDlg {
+    App app;
+    HWND hwnd = nullptr, label = nullptr;
+    int result = 1; // 0 已消失, 1 用户取消等待, 2 超时
+    bool done = false;
+    DWORD start = 0;
+};
+static LRESULT CALLBACK WaitProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* dlg = (WaitDlg*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = (CREATESTRUCTW*)lp;
+        dlg = (WaitDlg*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)dlg);
+        dlg->hwnd = hwnd;
+        dlg->start = GetTickCount();
+        dlg->label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                                     12, 12, 416, 44, hwnd, nullptr, nullptr, nullptr);
+        HWND btn = CreateWindowExW(0, L"BUTTON", L"取消等待", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                                   164, 64, 110, 30, hwnd, (HMENU)2, nullptr, nullptr);
+        SendMessageW(dlg->label, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(btn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        BOOL dark = IsDark() ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+        SetTimer(hwnd, 1, 500, nullptr);
+        return 0;
+    }
+    case WM_TIMER: {
+        if (!AppStillInstalled(dlg->app)) {
+            dlg->result = 0;
+            dlg->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        DWORD elapsed = GetTickCount() - dlg->start;
+        if (elapsed >= 180000) {
+            dlg->result = 2;
+            dlg->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        std::wstring text = L"正在等待「" + dlg->app.name + L"」卸载完成… 已等待 " +
+            std::to_wstring(elapsed / 1000) + L" 秒，条目消失后自动检查残留。";
+        SetWindowTextW(dlg->label, text.c_str());
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 2 || LOWORD(wp) == IDCANCEL) {
+            dlg->result = 1;
+            dlg->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        dlg->result = 1;
+        dlg->done = true;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static int WaitAppGone(const App& app) {
+    if (!AppStillInstalled(app)) return 0;
+    WaitDlg dlg;
+    dlg.app = app;
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"LuckyWait", L"等待卸载完成",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 460, 140,
+        g_hwnd, nullptr, GetModuleHandleW(nullptr), &dlg);
+    if (!hwnd) return AppStillInstalled(app) ? 2 : 0;
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    MSG msg;
+    while (!dlg.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g_hwnd, TRUE);
+    SetForegroundWindow(g_hwnd);
+    return dlg.result;
+}
+static void CheckLeftoversAfterUninstall(const App& app) {
+    int r = WaitAppGone(app);
+    RefreshList(true);
+    if (r == 0 || !AppStillInstalled(app)) {
+        ScanAndShowLeftovers({app});
+        return;
+    }
+    std::wstring msg = (r == 2)
+        ? L"等待超时，「" + app.name + L"」的条目仍在。可能卸载未完成，或卸载程序还在后台运行。\n\n仍然检查残留吗？"
+        : L"已取消等待，「" + app.name + L"」的条目仍在。可能卸载未完成，或卸载程序还在后台运行。\n\n仍然检查残留吗？";
+    if (MessageBoxW(g_hwnd, msg.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) == IDYES)
+        ScanAndShowLeftovers({app});
+}
 static void DoUninstall(const App& app, bool modify) {
     if (app.isStore) {
         if (modify) return;
         std::wstring msg = L"确定卸载商店应用「" + app.name + L"」吗？";
         if (MessageBoxW(g_hwnd, msg.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        App copy = app;
         std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Remove-AppxPackage -Package '" +
                            app.packageFullName + L"'\"";
-        RunAndWait(cmd, true);
-        RefreshList(true);
+        if (!RunAndWait(cmd, true)) return;
+        CheckLeftoversAfterUninstall(copy);
         return;
     }
     std::wstring cmd = modify ? app.modifyPath : app.uninstallString;
@@ -940,15 +1046,11 @@ static void DoUninstall(const App& app, bool modify) {
     }
     App copy = app;
     if (!RunAndWait(cmd)) return;
-    RefreshList(true);
-    if (!modify) {
-        if (AppStillInstalled(copy)) {
-            MessageBoxW(g_hwnd, L"卸载程序已结束，但条目仍在。可能卸载未完成，或卸载程序还在后台运行。",
-                        kAppName, MB_OK | MB_ICONINFORMATION);
-        } else {
-            ScanAndShowLeftovers({copy});
-        }
+    if (modify) {
+        RefreshList(true);
+        return;
     }
+    CheckLeftoversAfterUninstall(copy);
 }
 static bool DeleteUninstallKey(const App& app) {
     if (app.isStore) return false;
@@ -1054,6 +1156,14 @@ static int MatchScore(const std::wstring& candidate, const App& app) {
     std::wstring p = NormalizeName(app.publisher);
     if (c.empty()) return 0;
     if (!n.empty() && c == n) return 3;
+    if (app.isStore) {
+        std::wstring identity = NormalizeName(app.packageFullName.substr(0, app.packageFullName.find(L'_')));
+        std::wstring family = NormalizeName(app.packageFamilyName);
+        if (!identity.empty() && c == identity) return 3;
+        if (!family.empty() && c == family) return 3;
+        if (identity.size() >= 6 && c.find(identity) != std::wstring::npos) return 2;
+        if (c.size() >= 6 && identity.find(c) != std::wstring::npos) return 2;
+    }
     if (n.size() >= 4 && (c.find(n) != std::wstring::npos || n.find(c) != std::wstring::npos)) return 2;
     if (p.size() >= 4 && c == p) return 1;
     if (p.size() >= 5 && c.find(p) != std::wstring::npos) return 1;
@@ -1125,8 +1235,30 @@ static void ScanRegRoot(HKEY root, REGSAM view, const wchar_t* label,
         if (RegEnumKeyExW(key, i, &name[0], &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) continue;
         name.resize(len);
         std::wstring lower = Lower(name);
-        if (lower == L"microsoft" || lower == L"classes" || lower == L"policies" ||
-            lower == L"luckyuninstaller") continue;
+        if (lower == L"classes" || lower == L"policies" || lower == L"luckyuninstaller") continue;
+        if (lower == L"microsoft") {
+            HKEY sub;
+            if (RegOpenKeyExW(root, L"Software\\Microsoft", 0, KEY_READ | view, &sub) == ERROR_SUCCESS) {
+                DWORD sc = 0, sml = 0;
+                RegQueryInfoKeyW(sub, nullptr, nullptr, nullptr, &sc, &sml, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                for (DWORD j = 0; j < sc && !g_scanCancel; j++) {
+                    std::wstring child(sml + 2, L'\0');
+                    DWORD cl = (DWORD)child.size();
+                    if (RegEnumKeyExW(sub, j, &child[0], &cl, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) continue;
+                    child.resize(cl);
+                    std::wstring cl2 = Lower(child);
+                    if (cl2 == L"windows" || cl2 == L"windows nt" || cl2 == L"office") continue;
+                    for (auto& app : apps) {
+                        if (MatchScore(child, app) >= 2) {
+                            AddLeftover(out, {1, std::wstring(label) + L"\\Software\\Microsoft\\" + child,
+                                              root, view, L"Software\\Microsoft\\" + child, true, false});
+                        }
+                    }
+                }
+                RegCloseKey(sub);
+            }
+            continue;
+        }
         for (auto& app : apps) {
             int score = MatchScore(name, app);
             if (score >= 1) {
@@ -1161,6 +1293,16 @@ static std::vector<Leftover> CollectLeftovers(const std::vector<App>& apps) {
     for (auto& app : apps) {
         if (!app.isStore && !app.installDir.empty() && PathExists(app.installDir) && !IsProtectedPath(app.installDir))
             AddLeftover(out, {0, app.installDir, nullptr, 0, L"", true, false});
+        if (app.isStore) {
+            std::wstring local = KnownFolder(FOLDERID_LocalAppData);
+            if (!local.empty() && !app.packageFamilyName.empty()) {
+                std::wstring pkgDir = local + L"\\Packages\\" + app.packageFamilyName;
+                if (PathExists(pkgDir) && !IsProtectedPath(pkgDir))
+                    AddLeftover(out, {0, pkgDir, nullptr, 0, L"", true, false});
+            }
+            if (!app.installDir.empty() && PathExists(app.installDir) && !IsProtectedPath(app.installDir))
+                AddLeftover(out, {0, app.installDir, nullptr, 0, L"", false, false});
+        }
     }
     std::vector<std::wstring> roots = {
         KnownFolder(FOLDERID_ProgramFiles), KnownFolder(FOLDERID_ProgramFilesX86),
@@ -1745,6 +1887,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     lc.hIconSm = wc.hIconSm;
     lc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassExW(&lc);
+    WNDCLASSEXW wcWait{};
+    wcWait.cbSize = sizeof(wcWait);
+    wcWait.lpfnWndProc = WaitProc;
+    wcWait.hInstance = inst;
+    wcWait.lpszClassName = L"LuckyWait";
+    wcWait.hIcon = wc.hIcon;
+    wcWait.hIconSm = wc.hIconSm;
+    wcWait.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassExW(&wcWait);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, kAppName,
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 920, 640,
         nullptr, BuildMenu(), inst, nullptr);
