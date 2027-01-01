@@ -535,54 +535,6 @@ static bool IsKnownFrameworkIdentity(const std::wstring& identity) {
         if (StartsWithI(id, pre)) return true;
     return false;
 }
-struct StoreAppEntry {
-    std::wstring name;
-    std::wstring logo;
-};
-static std::vector<StoreAppEntry> ManifestApplications(const std::wstring& xml,
-                                                       const std::wstring& packageFullName,
-                                                       const std::wstring& installDir) {
-    std::vector<StoreAppEntry> entries;
-    if (xml.empty()) return entries;
-    const std::wstring needle = L"<Application";
-    size_t pos = 0;
-    while ((pos = xml.find(needle, pos)) != std::wstring::npos && entries.size() < 6) {
-        size_t after = pos + needle.size();
-        if (after < xml.size() && (iswspace(xml[after]) || xml[after] == L'>' || xml[after] == L'/')) {
-            size_t openEnd = xml.find(L'>', after);
-            if (openEnd == std::wstring::npos) break;
-            size_t blockEnd = openEnd + 1;
-            if (openEnd == 0 || xml[openEnd - 1] != L'/') {
-                size_t close = xml.find(L"</Application>", openEnd);
-                if (close != std::wstring::npos) blockEnd = close + 14;
-            }
-            std::wstring block = xml.substr(pos, blockEnd - pos);
-            std::wstring id = ManifestAttr(block, L"Application", L"Id");
-            std::wstring name = ResolveIndirect(
-                ManifestAttr(block, L"VisualElements", L"DisplayName"), packageFullName);
-            if (name.empty()) name = Trim(id);
-            if (!name.empty() && !IsIndirectString(name)) {
-                bool dup = false;
-                for (auto& e : entries)
-                    if (Lower(e.name) == Lower(name)) { dup = true; break; }
-                if (!dup) {
-                    StoreAppEntry entry;
-                    entry.name = name;
-                    entry.logo = ResolveLogoPath(
-                        installDir, ManifestAttr(block, L"VisualElements", L"Square44x44Logo"));
-                    if (entry.logo.empty())
-                        entry.logo = ResolveLogoPath(
-                            installDir, ManifestAttr(block, L"VisualElements", L"Square71x71Logo"));
-                    entries.push_back(entry);
-                }
-            }
-            pos = blockEnd;
-        } else {
-            pos = after;
-        }
-    }
-    return entries;
-}
 static void EnumerateStore(std::vector<App>& out) {
     const wchar_t* sub = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
     HKEY key;
@@ -667,20 +619,7 @@ static void EnumerateStore(std::vector<App>& out) {
         RegCloseKey(subkey);
     }
     RegCloseKey(key);
-    for (auto& pkg : packages) {
-        std::wstring xml = ManifestXml(pkg.installDir);
-        auto entries = ManifestApplications(xml, pkg.packageFullName, pkg.installDir);
-        if (entries.size() <= 1) {
-            out.push_back(pkg);
-            continue;
-        }
-        for (auto& entry : entries) {
-            App app = pkg;
-            app.name = entry.name;
-            if (!entry.logo.empty()) app.displayIcon = entry.logo;
-            out.push_back(app);
-        }
-    }
+    out.insert(out.end(), packages.begin(), packages.end());
 }
 static std::wstring IconPath(const App& app, int& index) {
     index = 0;
