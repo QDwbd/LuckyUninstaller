@@ -839,7 +839,7 @@ static void FillRoundGradAA(HDC dc, RECT rc, int radius, COLORREF top, COLORREF 
 static void FillRoundRect(HDC dc, RECT rc, int radius, COLORREF fill, COLORREF border) {
     FillRoundAA(dc, rc, radius, fill, border);
 }
-static void DrawRoundButton(const DRAWITEMSTRUCT* dis, bool primary, bool active) {
+static void DrawRoundButtonInner(const DRAWITEMSTRUCT* dis, bool primary, bool active) {
     Palette pal = GetPalette();
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     bool hover = g_hoverBtn == dis->hwndItem;
@@ -879,6 +879,28 @@ static void DrawRoundButton(const DRAWITEMSTRUCT* dis, bool primary, bool active
     HGDIOBJ of = SelectObject(dis->hDC, (active || primary) ? g_fontBold : g_font);
     DrawTextW(dis->hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dis->hDC, of);
+}
+static void DrawRoundButton(const DRAWITEMSTRUCT* dis, bool primary, bool active) {
+    int w = dis->rcItem.right - dis->rcItem.left;
+    int h = dis->rcItem.bottom - dis->rcItem.top;
+    if (w <= 0 || h <= 0) return;
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
+    if (!mem || !bmp) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        DrawRoundButtonInner(dis, primary, active);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    DRAWITEMSTRUCT local = *dis;
+    local.hDC = mem;
+    local.rcItem = {0, 0, w, h};
+    DrawRoundButtonInner(&local, primary, active);
+    BitBlt(dis->hDC, dis->rcItem.left, dis->rcItem.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
 }
 static void ApplyFonts(HWND parent) {
     for (HWND child = GetWindow(parent, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
@@ -1835,7 +1857,7 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         dlg->label = CreateWindowExW(0, L"STATIC", L"正在扫描残留…", WS_CHILD | WS_VISIBLE,
                                      DpiScale(16), DpiScale(12), DpiScale(640), DpiScale(24), hwnd, nullptr, nullptr, nullptr);
         dlg->list = CreateWindowExW(0, WC_LISTVIEWW, L"",
-            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_OWNERDRAWFIXED,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
             DpiScale(16), DpiScale(44), DpiScale(640), DpiScale(320), hwnd, nullptr, nullptr, nullptr);
         ListView_SetExtendedListViewStyle(dlg->list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         LVCOLUMNW col{};
@@ -1859,6 +1881,8 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         ListView_SetTextBkColor(dlg->list, pal.list);
         ListView_SetTextColor(dlg->list, pal.text);
         SetWindowTheme(dlg->list, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        HWND header = ListView_GetHeader(dlg->list);
+        if (header) SetWindowTheme(header, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         SetWindowTheme(dlg->okBtn, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         SetWindowTheme(dlg->cancelBtn, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         return 0;
@@ -1879,12 +1903,12 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (dlg->worker) { CloseHandle(dlg->worker); dlg->worker = nullptr; }
         if (dlg->items.empty()) {
             SetWindowTextW(dlg->label, L"未发现残留。");
-            SetWindowTextW(dlg->okBtn, L"关闭");
+            SetWindowTextW(dlg->okBtn, L"关闭"); InvalidateRect(dlg->okBtn, nullptr, TRUE);
         } else {
             std::wstring text = L"发现 " + std::to_wstring(dlg->items.size()) +
                 L" 项可能的残留。高置信项已默认勾选，删除前请确认。";
             SetWindowTextW(dlg->label, text.c_str());
-            SetWindowTextW(dlg->okBtn, L"删除选中");
+            SetWindowTextW(dlg->okBtn, L"删除选中"); InvalidateRect(dlg->okBtn, nullptr, TRUE);
             const wchar_t* types[] = {L"文件/目录", L"注册表", L"快捷方式"};
             for (int i = 0; i < (int)dlg->items.size(); i++) {
                 LVITEMW item{};
@@ -1895,6 +1919,7 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 ListView_SetItemText(dlg->list, i, 1, const_cast<LPWSTR>(dlg->items[i].path.c_str()));
                 ListView_SetCheckState(dlg->list, i, dlg->items[i].checked);
             }
+            InvalidateRect(dlg->list, nullptr, TRUE);
         }
         return 0;
     }
@@ -1980,7 +2005,7 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             g_deleteCancel = false;
             dlg->deleting = true;
-            SetWindowTextW(dlg->okBtn, L"停止删除");
+            SetWindowTextW(dlg->okBtn, L"停止删除"); InvalidateRect(dlg->okBtn, nullptr, TRUE);
             EnableWindow(dlg->list, FALSE);
             std::wstring text = L"正在删除残留… 0 / " + std::to_wstring(dlg->deleteQueue.size());
             SetWindowTextW(dlg->label, text.c_str());
@@ -1988,7 +2013,7 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (!dlg->worker) {
                 dlg->deleting = false;
                 EnableWindow(dlg->list, TRUE);
-                SetWindowTextW(dlg->okBtn, L"删除选中");
+                SetWindowTextW(dlg->okBtn, L"删除选中"); InvalidateRect(dlg->okBtn, nullptr, TRUE);
                 MessageBoxW(hwnd, L"无法启动删除线程。", kAppName, MB_OK | MB_ICONERROR);
             }
             return 0;
@@ -2643,7 +2668,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             0, 0, 10, 10, hwnd, (HMENU)IDM_MENU, nullptr, nullptr);
         g_list = CreateWindowExW(0, WC_LISTVIEWW, L"",
-            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_OWNERDRAWFIXED,
             0, 0, 10, 10, hwnd, (HMENU)ID_LIST, nullptr, nullptr);
         ListView_SetExtendedListViewStyle(g_list,
             LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
