@@ -39,7 +39,7 @@
 #endif
 
 static const wchar_t* kAppName = L"LuckyUninstaller";
-static const wchar_t* kVersion = L"0.1.3";
+static const wchar_t* kVersion = L"1.0.0";
 
 struct App {
     std::wstring name, version, publisher, installDir, uninstallString, modifyPath;
