@@ -791,6 +791,38 @@ static int DpiScale(int v) {
     if (!dpi) dpi = 96;
     return MulDiv(v, (int)dpi, 96);
 }
+static RECT MonitorWorkArea(HMONITOR mon) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+    RECT rc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
+    return rc;
+}
+static void CenterWindowOnWorkArea(HWND hwnd) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    RECT work = MonitorWorkArea(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY));
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    int x = work.left + ((work.right - work.left) - w) / 2;
+    int y = work.top + ((work.bottom - work.top) - h) / 2;
+    SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void CenterWindowOnParent(HWND hwnd) {
+    if (!g_hwnd) { CenterWindowOnWorkArea(hwnd); return; }
+    RECT parent, rc;
+    GetWindowRect(g_hwnd, &parent);
+    GetWindowRect(hwnd, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    int x = parent.left + ((parent.right - parent.left) - w) / 2;
+    int y = parent.top + ((parent.bottom - parent.top) - h) / 2;
+    RECT work = MonitorWorkArea(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY));
+    x = std::max((int)work.left, std::min(x, (int)work.right - w));
+    y = std::max((int)work.top, std::min(y, (int)work.bottom - h));
+    SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
 static HFONT MakeFontFace(int pt, int weight, const wchar_t* face) {
     UINT dpi = g_hwnd ? GetDpiForWindow(g_hwnd) : GetDpiForSystem();
     if (!dpi) dpi = 96;
@@ -1250,6 +1282,7 @@ static int WaitAppGone(const App& app, const std::wstring& prefix = L"",
         WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(460), DpiScale(150),
         g_hwnd, nullptr, GetModuleHandleW(nullptr), &dlg);
     if (!hwnd) return AppStillInstalled(app) ? 2 : 0;
+    CenterWindowOnParent(hwnd);
     EnableWindow(g_hwnd, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     MSG msg;
@@ -2093,6 +2126,7 @@ static void ScanAndShowLeftovers(const std::vector<App>& apps) {
         WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(688), DpiScale(462),
         g_hwnd, nullptr, GetModuleHandleW(nullptr), &dlg);
     if (!hwnd) return;
+    CenterWindowOnParent(hwnd);
     EnableWindow(g_hwnd, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     g_deleteCancel = false;
@@ -2162,6 +2196,7 @@ static void ShowAbout() {
         WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(420), DpiScale(222),
         g_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!hwnd) return;
+    CenterWindowOnParent(hwnd);
     EnableWindow(g_hwnd, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     MSG msg;
@@ -2998,6 +3033,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(1080), DpiScale(720),
         nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 1;
+    CenterWindowOnWorkArea(hwnd);
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
     HACCEL accel = LoadAcceleratorsW(inst, MAKEINTRESOURCEW(1));
