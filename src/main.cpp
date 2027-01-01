@@ -17,6 +17,7 @@
 #include <shlobj.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <wincodec.h>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -34,10 +35,11 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "windowscodecs.lib")
 #endif
 
 static const wchar_t* kAppName = L"LuckyUninstaller";
-static const wchar_t* kVersion = L"0.1.1";
+static const wchar_t* kVersion = L"0.1.2";
 
 struct App {
     std::wstring name, version, publisher, installDir, uninstallString, modifyPath;
@@ -117,6 +119,10 @@ static DWORD RegDword(HKEY key, const wchar_t* name, DWORD def = 0) {
     DWORD v = def, size = sizeof(v), type = 0;
     if (RegQueryValueExW(key, name, nullptr, &type, (LPBYTE)&v, &size) == ERROR_SUCCESS && type == REG_DWORD) return v;
     return def;
+}
+static bool RegDwordOpt(HKEY key, const wchar_t* name, DWORD& out) {
+    DWORD size = sizeof(out), type = 0;
+    return RegQueryValueExW(key, name, nullptr, &type, (LPBYTE)&out, &size) == ERROR_SUCCESS && type == REG_DWORD;
 }
 static bool PathExists(const std::wstring& p) {
     return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -314,7 +320,7 @@ static std::wstring XmlUnescape(std::wstring v) {
     }
     return Trim(v);
 }
-static std::wstring ManifestValue(const std::wstring& dir, const wchar_t* tag) {
+static std::wstring ManifestXml(const std::wstring& dir) {
     if (dir.empty()) return L"";
     HANDLE f = CreateFileW((dir + L"\\AppxManifest.xml").c_str(), GENERIC_READ, FILE_SHARE_READ,
                            nullptr, OPEN_EXISTING, 0, nullptr);
@@ -333,6 +339,10 @@ static std::wstring ManifestValue(const std::wstring& dir, const wchar_t* tag) {
     if (!n) return L"";
     std::wstring xml(n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &xml[0], n);
+    return xml;
+}
+static std::wstring ManifestValue(const std::wstring& xml, const wchar_t* tag) {
+    if (xml.empty()) return L"";
     std::wstring open = std::wstring(L"<") + tag + L">";
     std::wstring close = std::wstring(L"</") + tag + L">";
     size_t a = xml.find(open);
@@ -342,23 +352,149 @@ static std::wstring ManifestValue(const std::wstring& dir, const wchar_t* tag) {
     if (b == std::wstring::npos) return L"";
     return XmlUnescape(xml.substr(a, b - a));
 }
-static std::wstring ResolveIndirect(const std::wstring& value, const std::wstring& packageFullName) {
-    if (!StartsWithI(value, L"ms-resource")) return value;
-    std::wstring key = value.substr(11);
-    while (!key.empty() && (key[0] == L':' || key[0] == L'/')) key.erase(key.begin());
-    std::wstring identity = packageFullName.substr(0, packageFullName.find(L'_'));
-    std::wstring candidates[] = {
-        value,
-        L"@{" + packageFullName + L"?ms-resource://" + identity + L"/Resources/" + key + L"}",
-        L"@{" + packageFullName + L"?ms-resource:///" + key + L"}",
-    };
-    for (auto& c : candidates) {
-        wchar_t buf[512] = L"";
-        if (SUCCEEDED(SHLoadIndirectString(c.c_str(), buf, 512, nullptr)) && buf[0] &&
-            !StartsWithI(buf, L"ms-resource"))
-            return buf;
+static std::wstring ManifestAttr(const std::wstring& xml, const wchar_t* element, const wchar_t* attr) {
+    if (xml.empty()) return L"";
+    std::wstring needle = std::wstring(L"<") + element;
+    size_t pos = 0;
+    while ((pos = xml.find(needle, pos)) != std::wstring::npos) {
+        size_t after = pos + needle.size();
+        if (after < xml.size() && (iswspace(xml[after]) || xml[after] == L'>' || xml[after] == L'/')) {
+            size_t end = xml.find(L'>', after);
+            if (end == std::wstring::npos) return L"";
+            std::wstring tagText = xml.substr(after, end - after);
+            std::wstring key = std::wstring(attr) + L"=\"";
+            size_t a = tagText.find(key);
+            if (a == std::wstring::npos) return L"";
+            a += key.size();
+            size_t b = tagText.find(L'"', a);
+            if (b == std::wstring::npos) return L"";
+            return XmlUnescape(tagText.substr(a, b - a));
+        }
+        pos = after;
     }
     return L"";
+}
+static bool IsIndirectString(const std::wstring& v) {
+    return StartsWithI(v, L"@{") || StartsWithI(v, L"ms-resource");
+}
+static std::wstring ResolveIndirect(const std::wstring& value, const std::wstring& packageFullName) {
+    std::wstring v = Trim(value);
+    if (v.empty()) return L"";
+    if (!IsIndirectString(v)) return v;
+    std::vector<std::wstring> candidates;
+    if (StartsWithI(v, L"@{")) {
+        candidates.push_back(v);
+    } else {
+        std::wstring key = v.substr(11);
+        while (!key.empty() && (key[0] == L':' || key[0] == L'/')) key.erase(key.begin());
+        std::wstring identity = packageFullName.substr(0, packageFullName.find(L'_'));
+        candidates.push_back(L"@{" + packageFullName + L"?ms-resource://" + identity + L"/Resources/" + key + L"}");
+        candidates.push_back(L"@{" + packageFullName + L"?ms-resource:///" + key + L"}");
+        candidates.push_back(L"@{" + packageFullName + L"?ms-resource://" + identity + L"/" + key + L"}");
+    }
+    for (auto& c : candidates) {
+        wchar_t buf[1024] = L"";
+        if (SUCCEEDED(SHLoadIndirectString(c.c_str(), buf, 1024, nullptr)) && buf[0] &&
+            !IsIndirectString(Trim(buf)))
+            return Trim(buf);
+    }
+    return L"";
+}
+static bool IsGuidName(std::wstring s) {
+    s = Trim(s);
+    if (s.size() >= 2 && s.front() == L'{' && s.back() == L'}') s = s.substr(1, s.size() - 2);
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != L'-') return false;
+        } else if (!iswxdigit(s[i])) return false;
+    }
+    return true;
+}
+static std::wstring PublisherCN(const std::wstring& identityPublisher) {
+    std::wstring lower = Lower(identityPublisher);
+    size_t a = lower.find(L"cn=");
+    if (a == std::wstring::npos) return L"";
+    a += 3;
+    std::wstring v;
+    bool quoted = a < identityPublisher.size() && identityPublisher[a] == L'"';
+    if (quoted) a++;
+    for (size_t i = a; i < identityPublisher.size(); i++) {
+        wchar_t c = identityPublisher[i];
+        if (quoted ? c == L'"' : c == L',') break;
+        v += c;
+    }
+    v = Trim(v);
+    return IsGuidName(v) ? L"" : v;
+}
+static std::wstring ResolveLogoPath(const std::wstring& dir, const std::wstring& logoRaw) {
+    std::wstring logo = Trim(ExpandEnv(logoRaw));
+    if (logo.empty() || dir.empty()) return L"";
+    for (auto& c : logo) if (c == L'/') c = L'\\';
+    bool absolute = (logo.size() > 2 && logo[1] == L':' && logo[2] == L'\\') ||
+                    StartsWithI(logo, L"\\\\");
+    std::wstring full = absolute ? logo : dir + L"\\" + logo;
+    DWORD attr = GetFileAttributesW(full.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return full;
+    size_t slash = full.rfind(L'\\');
+    if (slash == std::wstring::npos) return L"";
+    std::wstring parent = full.substr(0, slash);
+    std::wstring file = full.substr(slash + 1);
+    size_t dot = file.find(L'.');
+    std::wstring stem = dot == std::wstring::npos ? file : file.substr(0, dot);
+    std::wstring best;
+    int bestScore = 1000000;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((parent + L"\\" + stem + L"*.png").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        std::wstring rest = Lower(name.substr(stem.size()));
+        if (!rest.empty() && rest[0] != L'.' && rest[0] != L'_' && rest[0] != L'-') continue;
+        int score = 100;
+        if (rest.find(L"targetsize-32") != std::wstring::npos) score = 10;
+        else if (rest.find(L"targetsize-44") != std::wstring::npos) score = 12;
+        else if (rest.find(L"targetsize-48") != std::wstring::npos) score = 14;
+        else if (rest.find(L"scale-100") != std::wstring::npos) score = 20;
+        else if (rest == L".png") score = 5;
+        else if (rest.find(L"scale-") != std::wstring::npos) score = 30;
+        if (rest.find(L"contrast") != std::wstring::npos) score += 50;
+        if (rest.find(L"wide") != std::wstring::npos || rest.find(L"splash") != std::wstring::npos ||
+            rest.find(L"lock") != std::wstring::npos) score += 200;
+        if (score < bestScore) {
+            bestScore = score;
+            best = parent + L"\\" + name;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return best;
+}
+static std::wstring FindStoreLogo(const std::wstring& dir, const std::wstring& regLogo,
+                                  const std::wstring& xml) {
+    std::wstring candidates[] = {
+        regLogo,
+        ManifestAttr(xml, L"VisualElements", L"Square44x44Logo"),
+        ManifestAttr(xml, L"VisualElements", L"Square71x71Logo"),
+        ManifestValue(xml, L"Logo"),
+    };
+    for (auto& c : candidates) {
+        std::wstring p = ResolveLogoPath(dir, c);
+        if (!p.empty()) return p;
+    }
+    return L"";
+}
+static bool VersionGreater(const std::wstring& a, const std::wstring& b) {
+    size_t ia = 0, ib = 0;
+    while (ia < a.size() || ib < b.size()) {
+        long va = 0, vb = 0;
+        while (ia < a.size() && iswdigit(a[ia])) va = va * 10 + (a[ia++] - L'0');
+        while (ib < b.size() && iswdigit(b[ib])) vb = vb * 10 + (b[ib++] - L'0');
+        if (va != vb) return va > vb;
+        if (ia < a.size() && a[ia] == L'.') ia++;
+        if (ib < b.size() && b[ib] == L'.') ib++;
+    }
+    return false;
 }
 static std::wstring FileTimeToDate(FILETIME ft) {
     FILETIME local;
@@ -381,32 +517,38 @@ static void EnumerateStore(std::vector<App>& out) {
         name.resize(len);
         HKEY subkey;
         if (RegOpenKeyExW(key, name.c_str(), 0, KEY_READ, &subkey) != ERROR_SUCCESS) continue;
-        if (!RegDword(subkey, L"IsFramework") && !RegDword(subkey, L"IsResourcePackage") &&
-            !RegDword(subkey, L"NonRemovable")) {
+        std::wstring identity = name.substr(0, name.find(L'_'));
+        DWORD signatureKind = 0;
+        bool hasSignatureKind = RegDwordOpt(subkey, L"SignatureKind", signatureKind);
+        bool skip = IsGuidName(identity) || RegDword(subkey, L"IsFramework") ||
+                    RegDword(subkey, L"IsResourcePackage") || RegDword(subkey, L"NonRemovable") ||
+                    (hasSignatureKind && signatureKind == 4);
+        if (!skip) {
             App app;
             app.isStore = true;
             app.packageFullName = name;
-            std::wstring display = RegStr(subkey, L"DisplayName");
-            app.name = (!display.empty() && !StartsWithI(display, L"ms-resource")) ? display : PrettyPackageName(name);
+            app.installDir = RegStr(subkey, L"PackageRootFolder");
+            if (Lower(app.installDir).find(L"\\systemapps\\") != std::wstring::npos) {
+                RegCloseKey(subkey);
+                continue;
+            }
+            std::wstring xml = ManifestXml(app.installDir);
+            std::wstring identityPublisher = ManifestAttr(xml, L"Identity", L"Publisher");
+            if (!hasSignatureKind && Lower(PublisherCN(identityPublisher)) == L"microsoft windows") {
+                RegCloseKey(subkey);
+                continue;
+            }
+            app.name = ResolveIndirect(RegStr(subkey, L"DisplayName"), name);
+            if (app.name.empty())
+                app.name = ResolveIndirect(ManifestValue(xml, L"DisplayName"), name);
+            if (app.name.empty()) app.name = PrettyPackageName(name);
             size_t first = name.find(L'_'), second = first == std::wstring::npos ? first : name.find(L'_', first + 1);
             if (first != std::wstring::npos && second != std::wstring::npos)
                 app.version = name.substr(first + 1, second - first - 1);
-            app.publisher = RegStr(subkey, L"PublisherDisplayName");
-            app.installDir = RegStr(subkey, L"PackageRootFolder");
-            if (StartsWithI(app.name, L"ms-resource") || app.name == PrettyPackageName(name)) {
-                std::wstring resolved = ResolveIndirect(RegStr(subkey, L"DisplayName"), name);
-                if (resolved.empty()) {
-                    std::wstring mv = ManifestValue(app.installDir, L"DisplayName");
-                    resolved = ResolveIndirect(mv, name);
-                }
-                if (!resolved.empty()) app.name = resolved;
-            }
-            if (StartsWithI(app.publisher, L"ms-resource")) {
-                std::wstring resolved = ResolveIndirect(app.publisher, name);
-                if (resolved.empty())
-                    resolved = ResolveIndirect(ManifestValue(app.installDir, L"PublisherDisplayName"), name);
-                app.publisher = resolved;
-            }
+            app.publisher = ResolveIndirect(RegStr(subkey, L"PublisherDisplayName"), name);
+            if (app.publisher.empty())
+                app.publisher = ResolveIndirect(ManifestValue(xml, L"PublisherDisplayName"), name);
+            if (app.publisher.empty()) app.publisher = PublisherCN(identityPublisher);
             FILETIME keyTime{};
             if (RegQueryInfoKeyW(subkey, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                  nullptr, nullptr, nullptr, nullptr, &keyTime) == ERROR_SUCCESS)
@@ -417,11 +559,19 @@ static void EnumerateStore(std::vector<App>& out) {
                     app.installDate = FileTimeToDate(fad.ftLastWriteTime);
             }
             app.recent = IsRecent(app.installDate);
-            app.displayIcon = RegStr(subkey, L"Logo");
+            app.displayIcon = FindStoreLogo(app.installDir, RegStr(subkey, L"Logo"), xml);
             app.root = HKEY_CURRENT_USER;
             app.keyName = name;
             app.regFullPath = std::wstring(L"HKEY_CURRENT_USER\\") + sub + L"\\" + name;
-            if (!app.name.empty()) out.push_back(app);
+            if (!app.name.empty()) {
+                int existing = -1;
+                for (int j = 0; j < (int)out.size(); j++) {
+                    std::wstring other = out[j].packageFullName.substr(0, out[j].packageFullName.find(L'_'));
+                    if (Lower(other) == Lower(identity)) { existing = j; break; }
+                }
+                if (existing < 0) out.push_back(app);
+                else if (VersionGreater(app.version, out[existing].version)) out[existing] = app;
+            }
         }
         RegCloseKey(subkey);
     }
@@ -451,29 +601,97 @@ static std::wstring IconPath(const App& app, int& index) {
     }
     return s;
 }
+static HICON LoadPngIcon(const std::wstring& path, int size) {
+    static IWICImagingFactory* factory = nullptr;
+    if (!factory && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(&factory))))
+        return nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnDemand, &decoder)))
+        return nullptr;
+    HICON icon = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    if (SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+        SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+        SUCCEEDED(scaler->Initialize(frame, size, size, WICBitmapInterpolationModeFant)) &&
+        SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(scaler, GUID_WICPixelFormat32bppPBGRA,
+                                        WICBitmapDitherTypeNone, nullptr, 0,
+                                        WICBitmapPaletteTypeCustom))) {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = size;
+        bi.bmiHeader.biHeight = -size;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (color && bits &&
+            SUCCEEDED(converter->CopyPixels(nullptr, size * 4, size * size * 4, (BYTE*)bits))) {
+            HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
+            ICONINFO info{};
+            info.fIcon = TRUE;
+            info.hbmColor = color;
+            info.hbmMask = mask;
+            icon = CreateIconIndirect(&info);
+            if (mask) DeleteObject(mask);
+        }
+        if (color) DeleteObject(color);
+    }
+    if (converter) converter->Release();
+    if (scaler) scaler->Release();
+    if (frame) frame->Release();
+    decoder->Release();
+    return icon;
+}
+static HICON ExtractExeIcon(const std::wstring& path, int index) {
+    HICON largeIcon = nullptr, smallIcon = nullptr;
+    if (ExtractIconExW(path.c_str(), index, &largeIcon, &smallIcon, 1) > 0) {
+        if (largeIcon) DestroyIcon(largeIcon);
+        if (smallIcon) return smallIcon;
+    }
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON) && sfi.hIcon)
+        return sfi.hIcon;
+    return nullptr;
+}
 static HICON LoadAppIcon(const App& app, int size) {
     int index = 0;
     std::wstring path = IconPath(app, index);
     if (!path.empty() && PathExists(path)) {
         std::wstring lower = Lower(path);
-        if (lower.size() > 4 && (lower.substr(lower.size() - 4) == L".ico" ||
-                                 lower.substr(lower.size() - 4) == L".png")) {
+        if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".png") {
+            HICON icon = LoadPngIcon(path, size);
+            if (icon) return icon;
+        } else if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".ico") {
             HICON icon = (HICON)LoadImageW(nullptr, path.c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE);
             if (icon) return icon;
+        } else {
+            HICON icon = ExtractExeIcon(path, index);
+            if (icon) return icon;
         }
-        HICON largeIcon = nullptr, smallIcon = nullptr;
-        if (ExtractIconExW(path.c_str(), index, &largeIcon, &smallIcon, 1) > 0) {
-            if (largeIcon) DestroyIcon(largeIcon);
-            if (smallIcon) return smallIcon;
-        }
-        SHFILEINFOW sfi{};
-        if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON) && sfi.hIcon)
-            return sfi.hIcon;
     }
     if (!app.installDir.empty() && PathExists(app.installDir)) {
-        SHFILEINFOW sfi{};
-        if (SHGetFileInfoW(app.installDir.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON) && sfi.hIcon)
-            return sfi.hIcon;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((app.installDir + L"\\*.exe").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::wstring lower = Lower(fd.cFileName);
+                if (lower.find(L"uninstall") != std::wstring::npos ||
+                    lower.find(L"setup") != std::wstring::npos ||
+                    lower.find(L"install") != std::wstring::npos) continue;
+                HICON icon = ExtractExeIcon(app.installDir + L"\\" + fd.cFileName, 0);
+                if (icon) {
+                    FindClose(h);
+                    return icon;
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
     }
     return LoadIconW(nullptr, IDI_APPLICATION);
 }
@@ -1349,6 +1567,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         g_status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, hwnd, (HMENU)ID_STATUS, nullptr, nullptr);
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        int parts[] = {cr.right - 20, -1};
+        SendMessageW(g_status, SB_SETPARTS, 2, (LPARAM)parts);
         for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
             SendMessageW(child, WM_SETFONT, (WPARAM)g_font, TRUE);
         UpdateMenuChecks();
@@ -1381,6 +1603,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SIZE: {
         int w = LOWORD(lp), h = HIWORD(lp);
+        int parts[] = {w - 20, -1};
+        SendMessageW(g_status, SB_SETPARTS, 2, (LPARAM)parts);
         SendMessageW(g_status, WM_SIZE, 0, 0);
         RECT sr;
         GetWindowRect(g_status, &sr);

@@ -24,12 +24,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "QDwbd"
             VALUE "FileDescription", "LuckyUninstaller"
-            VALUE "FileVersion", "0.1.1.0"
+            VALUE "FileVersion", "0.1.2.0"
             VALUE "InternalName", "LuckyUninstaller"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "LuckyUninstaller.exe"
             VALUE "ProductName", "LuckyUninstaller"
-            VALUE "ProductVersion", "0.1.1.0"
+            VALUE "ProductVersion", "0.1.2.0"
         END
     END
     BLOCK "VarFileInfo"
