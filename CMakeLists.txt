@@ -27,7 +27,7 @@ add_executable(LuckyUninstaller WIN32
 )
 
 target_compile_definitions(LuckyUninstaller PRIVATE UNICODE _UNICODE)
-target_link_libraries(LuckyUninstaller PRIVATE comctl32 comdlg32 shell32 advapi32 dwmapi uxtheme ole32 uuid shlwapi windowscodecs msimg32)
+target_link_libraries(LuckyUninstaller PRIVATE comctl32 comdlg32 shell32 advapi32 dwmapi uxtheme ole32 uuid shlwapi windowscodecs msimg32 gdiplus)
 
 if(MSVC)
     set_property(TARGET LuckyUninstaller PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
