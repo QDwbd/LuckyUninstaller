@@ -38,6 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "msimg32.lib")
 #endif
 
 static const wchar_t* kAppName = L"LuckyUninstaller";
@@ -73,8 +74,13 @@ static int g_darkMode = 0; // 0 system, 1 light, 2 dark
 static int g_sortCol = 0;
 static bool g_sortAsc = true;
 static HFONT g_font = nullptr, g_fontBold = nullptr, g_fontSmall = nullptr;
+static HFONT g_fontTitle = nullptr, g_fontSub = nullptr, g_fontNum = nullptr, g_fontHeader = nullptr;
 static HBRUSH g_bgBrush = nullptr, g_editBrush = nullptr;
 static bool g_busy = false;
+static int g_hoverRow = -1;
+static HWND g_hoverBtn = nullptr;
+static std::wstring g_statusLeft, g_statusSel;
+static RECT g_searchRect{}, g_trackRect{}, g_cardRect{};
 static const int kColWidths[] = {340, 100, 110, 180, 120};
 static std::atomic<int> g_loadGen{0};
 #define WM_APP_SIZE_DONE (WM_APP + 10)
@@ -737,35 +743,113 @@ static bool IsDark() {
 }
 struct Palette {
     COLORREF window, list, alt, text, muted, accent, onAccent, selBg, selText, header, edit, border, recent;
+    COLORREF hover, track, banner1, banner2, banner3, statusBg, shadow, accentDark;
 };
 static Palette GetPalette() {
     if (IsDark())
-        return {RGB(30,31,34), RGB(36,37,40), RGB(41,42,46), RGB(236,237,240), RGB(160,166,175),
-                RGB(80,140,230), RGB(255,255,255), RGB(40,66,110), RGB(255,255,255),
-                RGB(43,44,48), RGB(45,46,50), RGB(70,72,78), RGB(110,200,130)};
-    return {RGB(247,248,250), RGB(255,255,255), RGB(243,246,250), RGB(31,35,40), RGB(101,109,118),
-            RGB(37,99,235), RGB(255,255,255), RGB(219,234,254), RGB(23,43,77),
-            RGB(240,242,245), RGB(255,255,255), RGB(208,213,221), RGB(22,128,57)};
+        return {RGB(32,27,24), RGB(43,36,32), RGB(51,42,36), RGB(245,237,228), RGB(184,166,150),
+                RGB(251,146,60), RGB(255,255,255), RGB(90,52,24), RGB(255,231,209),
+                RGB(51,42,36), RGB(43,36,32), RGB(74,59,48), RGB(251,146,60),
+                RGB(61,46,34), RGB(58,47,40), RGB(20,28,38), RGB(92,52,32), RGB(180,83,9),
+                RGB(43,36,32), RGB(23,18,16), RGB(234,88,12)};
+    return {RGB(250,246,240), RGB(255,255,255), RGB(253,243,231), RGB(43,33,24), RGB(138,123,107),
+            RGB(249,115,22), RGB(255,255,255), RGB(255,231,209), RGB(124,58,6),
+            RGB(246,238,227), RGB(255,255,255), RGB(234,219,200), RGB(249,115,22),
+            RGB(255,241,224), RGB(241,228,211), RGB(30,42,58), RGB(124,74,45), RGB(249,115,22),
+            RGB(255,247,236), RGB(232,220,203), RGB(234,88,12)};
 }
 static int DpiScale(int v) {
     UINT dpi = g_hwnd ? GetDpiForWindow(g_hwnd) : GetDpiForSystem();
     if (!dpi) dpi = 96;
     return MulDiv(v, (int)dpi, 96);
 }
-static HFONT MakeFont(int pt, int weight) {
+static HFONT MakeFontFace(int pt, int weight, const wchar_t* face) {
     UINT dpi = g_hwnd ? GetDpiForWindow(g_hwnd) : GetDpiForSystem();
     if (!dpi) dpi = 96;
     return CreateFontW(-MulDiv(pt, (int)dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
 }
+static HFONT MakeFont(int pt, int weight) { return MakeFontFace(pt, weight, L"Microsoft YaHei UI"); }
 static void CreateFonts() {
     if (g_font) DeleteObject(g_font);
     if (g_fontBold) DeleteObject(g_fontBold);
     if (g_fontSmall) DeleteObject(g_fontSmall);
+    if (g_fontTitle) DeleteObject(g_fontTitle);
+    if (g_fontSub) DeleteObject(g_fontSub);
+    if (g_fontNum) DeleteObject(g_fontNum);
+    if (g_fontHeader) DeleteObject(g_fontHeader);
     g_font = MakeFont(10, FW_NORMAL);
     g_fontBold = MakeFont(10, FW_SEMIBOLD);
     g_fontSmall = MakeFont(9, FW_NORMAL);
+    g_fontTitle = MakeFont(18, FW_SEMIBOLD);
+    g_fontSub = MakeFont(10, FW_NORMAL);
+    g_fontNum = MakeFontFace(11, FW_BOLD, L"Consolas");
+    g_fontHeader = MakeFont(9, FW_SEMIBOLD);
+}
+// 暖阳科技风绘制小工具
+static COLORREF BlendColor(COLORREF a, COLORREF b, int pct) {
+    int r = GetRValue(a) + (GetRValue(b) - GetRValue(a)) * pct / 100;
+    int g = GetGValue(a) + (GetGValue(b) - GetGValue(a)) * pct / 100;
+    int bl = GetBValue(a) + (GetBValue(b) - GetBValue(a)) * pct / 100;
+    return RGB(r, g, bl);
+}
+static void FillRoundRect(HDC dc, RECT rc, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, brush);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+static void DrawRoundButton(const DRAWITEMSTRUCT* dis, bool primary, bool active) {
+    Palette pal = GetPalette();
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hover = g_hoverBtn == dis->hwndItem;
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    RECT rc = dis->rcItem;
+    SetBkMode(dis->hDC, TRANSPARENT);
+    if (active || primary) {
+        COLORREF top = pressed ? pal.accentDark : BlendColor(pal.accent, RGB(255, 190, 90), 35);
+        COLORREF bot = pressed ? pal.accentDark : pal.accentDark;
+        HRGN rgn = CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1,
+                                      DpiScale(18), DpiScale(18));
+        SelectClipRgn(dis->hDC, rgn);
+        TRIVERTEX v[2] = {{rc.left, rc.top, (COLOR16)(GetRValue(top) << 8),
+                           (COLOR16)(GetGValue(top) << 8), (COLOR16)(GetBValue(top) << 8), 0},
+                          {rc.right, rc.bottom, (COLOR16)(GetRValue(bot) << 8),
+                           (COLOR16)(GetGValue(bot) << 8), (COLOR16)(GetBValue(bot) << 8), 0}};
+        GRADIENT_RECT gr{0, 1};
+        GradientFill(dis->hDC, v, 2, &gr, 1, GRADIENT_FILL_RECT_V);
+        SelectClipRgn(dis->hDC, nullptr);
+        DeleteObject(rgn);
+        HPEN pen = CreatePen(PS_SOLID, 1, pal.accentDark);
+        HGDIOBJ op = SelectObject(dis->hDC, pen);
+        HGDIOBJ ob = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+        RoundRect(dis->hDC, rc.left, rc.top, rc.right, rc.bottom, DpiScale(18), DpiScale(18));
+        SelectObject(dis->hDC, op);
+        SelectObject(dis->hDC, ob);
+        DeleteObject(pen);
+        SetTextColor(dis->hDC, pal.onAccent);
+    } else {
+        bool inTrack = dis->CtlID == IDM_VIEW_DESKTOP || dis->CtlID == IDM_VIEW_STORE;
+        COLORREF fill = inTrack ? pal.track : (hover || pressed ? pal.hover : pal.list);
+        FillRoundRect(dis->hDC, rc, DpiScale(18), fill, inTrack ? pal.track : pal.border);
+        SetTextColor(dis->hDC, disabled ? pal.muted : pal.text);
+    }
+    wchar_t text[64] = L"";
+    GetWindowTextW(dis->hwndItem, text, 64);
+    HGDIOBJ of = SelectObject(dis->hDC, (active || primary) ? g_fontBold : g_font);
+    DrawTextW(dis->hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dis->hDC, of);
+    if (dis->itemState & ODS_FOCUS) {
+        RECT fr = rc;
+        InflateRect(&fr, -DpiScale(3), -DpiScale(3));
+        DrawFocusRect(dis->hDC, &fr);
+    }
 }
 static void ApplyFonts(HWND parent) {
     for (HWND child = GetWindow(parent, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
@@ -808,7 +892,11 @@ static void ApplyTheme() {
         SendMessageW(g_status, SB_SETBKCOLOR, 0, (LPARAM)pal.window);
     }
     ApplyMenuTheme();
-    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, TRUE);
+    if (g_hwnd) {
+        InvalidateRect(g_hwnd, nullptr, TRUE);
+        for (HWND child = GetWindow(g_hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+            InvalidateRect(child, nullptr, TRUE);
+    }
 }
 
 static int CompareApps(int a, int b) {
@@ -831,15 +919,17 @@ static void UpdateStatus() {
     wchar_t query[256] = L"";
     if (g_search) GetWindowTextW(g_search, query, 256);
     int selected = g_list ? ListView_GetSelectedCount(g_list) : 0;
-    std::wstring selText = selected > 1 ? L"，已选 " + std::to_wstring(selected) + L" 个" : L"";
+    g_statusSel = selected > 1 ? L"已选 " + std::to_wstring(selected) + L" 个" : L"";
     wchar_t status[320];
     if (Trim(query).empty())
-        swprintf(status, 320, L"共 %zu 个程序，占用 %s%s", g_view.size(),
-                 totalKB ? FormatSize(totalKB).c_str() : L"未知", selText.c_str());
+        swprintf(status, 320, L"共 %zu 个程序 · 占用 %s", g_view.size(),
+                 totalKB ? FormatSize(totalKB).c_str() : L"未知");
     else
-        swprintf(status, 320, L"匹配 %zu / 共 %zu 个程序，占用 %s%s", g_view.size(), g_apps.size(),
-                 totalKB ? FormatSize(totalKB).c_str() : L"未知", selText.c_str());
-    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)status);
+        swprintf(status, 320, L"匹配 %zu / 共 %zu 个程序 · 占用 %s", g_view.size(), g_apps.size(),
+                 totalKB ? FormatSize(totalKB).c_str() : L"未知");
+    g_statusLeft = status;
+    if (g_status) SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)status);
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 struct SizeJob {
     int gen;
@@ -889,7 +979,7 @@ static void RefreshList(bool reload) {
     }
     std::sort(g_view.begin(), g_view.end(), [](int a, int b) { return CompareApps(a, b) < 0; });
     if (g_images) ImageList_Destroy(g_images);
-    int iconSize = DpiScale(24);
+    int iconSize = DpiScale(32);
     g_images = ImageList_Create(iconSize, iconSize, ILC_COLOR32 | ILC_MASK, (int)g_view.size(), 16);
     for (int idx : g_view) {
         HICON icon = LoadAppIcon(g_apps[idx], iconSize);
@@ -984,6 +1074,7 @@ static bool AppStillInstalled(const App& app) {
     return ok;
 }
 static void ScanAndShowLeftovers(const std::vector<App>& apps);
+static LRESULT CALLBACK ButtonSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
 struct WaitDlg {
     App app;
     std::wstring prefix;
@@ -1003,9 +1094,10 @@ static LRESULT CALLBACK WaitProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         dlg->hwnd = hwnd;
         dlg->start = GetTickCount();
         dlg->label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                                     12, 12, 416, 44, hwnd, nullptr, nullptr, nullptr);
-        HWND btn = CreateWindowExW(0, L"BUTTON", dlg->cancelText.c_str(), WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                   164, 64, 110, 30, hwnd, (HMENU)2, nullptr, nullptr);
+                                     DpiScale(16), DpiScale(14), DpiScale(416), DpiScale(44), hwnd, nullptr, nullptr, nullptr);
+        HWND btn = CreateWindowExW(0, L"BUTTON", dlg->cancelText.c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                   DpiScale(164), DpiScale(68), DpiScale(120), DpiScale(36), hwnd, (HMENU)2, nullptr, nullptr);
+        SetWindowSubclass(btn, ButtonSubclass, 6, 0);
         SetWindowTheme(btn, IsDark() ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         SendMessageW(dlg->label, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(btn, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -1046,6 +1138,11 @@ static LRESULT CALLBACK WaitProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowTextW(dlg->label, text.c_str());
         return 0;
     }
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType == ODT_BUTTON) { DrawRoundButton(dis, false, false); return TRUE; }
+        break;
+    }
     case WM_COMMAND:
         if (LOWORD(wp) == 2 || LOWORD(wp) == IDCANCEL) {
             dlg->result = 1;
@@ -1073,7 +1170,7 @@ static int WaitAppGone(const App& app, const std::wstring& prefix = L"",
     dlg.prefix = prefix;
     dlg.cancelText = cancelText;
     HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"LuckyWait", L"等待卸载完成",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 460, 140,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(460), DpiScale(150),
         g_hwnd, nullptr, GetModuleHandleW(nullptr), &dlg);
     if (!hwnd) return AppStillInstalled(app) ? 2 : 0;
     EnableWindow(g_hwnd, FALSE);
@@ -1707,21 +1804,23 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)dlg);
         dlg->hwnd = hwnd;
         dlg->label = CreateWindowExW(0, L"STATIC", L"正在扫描残留…", WS_CHILD | WS_VISIBLE,
-                                     12, 10, 640, 22, hwnd, nullptr, nullptr, nullptr);
+                                     DpiScale(16), DpiScale(12), DpiScale(640), DpiScale(24), hwnd, nullptr, nullptr, nullptr);
         dlg->list = CreateWindowExW(0, WC_LISTVIEWW, L"",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS,
-            12, 38, 640, 320, hwnd, nullptr, nullptr, nullptr);
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
+            DpiScale(16), DpiScale(44), DpiScale(640), DpiScale(320), hwnd, nullptr, nullptr, nullptr);
         ListView_SetExtendedListViewStyle(dlg->list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         LVCOLUMNW col{};
         col.mask = LVCF_TEXT | LVCF_WIDTH;
-        col.pszText = const_cast<LPWSTR>(L"类型"); col.cx = 90;
+        col.pszText = const_cast<LPWSTR>(L"类型"); col.cx = DpiScale(100);
         ListView_InsertColumn(dlg->list, 0, &col);
-        col.pszText = const_cast<LPWSTR>(L"路径"); col.cx = 530;
+        col.pszText = const_cast<LPWSTR>(L"路径"); col.cx = DpiScale(520);
         ListView_InsertColumn(dlg->list, 1, &col);
-        dlg->okBtn = CreateWindowExW(0, L"BUTTON", L"停止扫描", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                     420, 368, 110, 30, hwnd, (HMENU)1, nullptr, nullptr);
-        dlg->cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE,
-                        542, 368, 110, 30, hwnd, (HMENU)2, nullptr, nullptr);
+        dlg->okBtn = CreateWindowExW(0, L"BUTTON", L"停止扫描", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                     DpiScale(412), DpiScale(376), DpiScale(116), DpiScale(38), hwnd, (HMENU)1, nullptr, nullptr);
+        dlg->cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        DpiScale(540), DpiScale(376), DpiScale(116), DpiScale(38), hwnd, (HMENU)2, nullptr, nullptr);
+        SetWindowSubclass(dlg->okBtn, ButtonSubclass, 7, 0);
+        SetWindowSubclass(dlg->cancelBtn, ButtonSubclass, 8, 0);
         for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
             SendMessageW(child, WM_SETFONT, (WPARAM)g_font, TRUE);
         BOOL dark = IsDark() ? TRUE : FALSE;
@@ -1789,6 +1888,30 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         MessageBoxW(hwnd, msg, kAppName, MB_OK | MB_ICONINFORMATION);
         dlg->done = true;
         DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType == ODT_BUTTON) {
+            DrawRoundButton(dis, dis->CtlID == 1, false);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_NOTIFY: {
+        auto* hdr = (NMHDR*)lp;
+        if (hdr->hwndFrom == dlg->list && hdr->code == NM_CUSTOMDRAW) {
+            auto* draw = (NMLVCUSTOMDRAW*)lp;
+            if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                Palette pal = GetPalette();
+                bool sel = (draw->nmcd.uItemState & CDIS_SELECTED) != 0;
+                draw->clrTextBk = sel ? pal.selBg
+                                  : (draw->nmcd.dwItemSpec % 2) ? pal.alt : pal.list;
+                draw->clrText = pal.text;
+                return CDRF_NEWFONT;
+            }
+        }
         return 0;
     }
     case WM_COMMAND:
@@ -1871,7 +1994,7 @@ static void ScanAndShowLeftovers(const std::vector<App>& apps) {
     LeftoverDlg dlg;
     dlg.apps = apps;
     HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"LuckyLeftover", L"残留扫描",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 680, 450,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(688), DpiScale(462),
         g_hwnd, nullptr, GetModuleHandleW(nullptr), &dlg);
     if (!hwnd) return;
     EnableWindow(g_hwnd, FALSE);
@@ -1900,9 +2023,10 @@ static LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             L"\n\n轻量 Windows 卸载工具，简体中文版。\n无更新检查，无遥测。\n\n"
             L"项目地址：https://github.com/QDwbd/LuckyUninstaller";
         HWND label = CreateWindowExW(0, L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE,
-                                     16, 14, 368, 110, hwnd, nullptr, nullptr, nullptr);
-        HWND btn = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                   150, 132, 100, 30, hwnd, (HMENU)1, nullptr, nullptr);
+                                     DpiScale(20), DpiScale(18), DpiScale(368), DpiScale(110), hwnd, nullptr, nullptr, nullptr);
+        HWND btn = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                   DpiScale(146), DpiScale(140), DpiScale(116), DpiScale(38), hwnd, (HMENU)1, nullptr, nullptr);
+        SetWindowSubclass(btn, ButtonSubclass, 9, 0);
         SendMessageW(label, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(btn, WM_SETFONT, (WPARAM)g_font, TRUE);
         SetWindowTheme(btn, IsDark() ? L"DarkMode_Explorer" : L"Explorer", nullptr);
@@ -1921,6 +2045,11 @@ static LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FillRect((HDC)wp, &rc, g_bgBrush ? g_bgBrush : (HBRUSH)(COLOR_WINDOW + 1));
         return 1;
     }
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType == ODT_BUTTON) { DrawRoundButton(dis, true, false); return TRUE; }
+        break;
+    }
     case WM_COMMAND:
         if (LOWORD(wp) == 1 || LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
         return 0;
@@ -1934,7 +2063,7 @@ static LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 static void ShowAbout() {
     HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"LuckyAbout", L"关于",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 420, 210,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(420), DpiScale(222),
         g_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!hwnd) return;
     EnableWindow(g_hwnd, FALSE);
@@ -2093,6 +2222,39 @@ static LRESULT CALLBACK ListSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, 
         HandleCommand(ListView_GetSelectedCount(hwnd) > 1 ? IDM_UNINSTALL_BATCH : IDM_UNINSTALL);
         return 0;
     }
+    if (msg == WM_MOUSEMOVE) {
+        LVHITTESTINFO hit{};
+        hit.pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        int row = ListView_HitTest(hwnd, &hit);
+        if (row != g_hoverRow) {
+            int old = g_hoverRow;
+            g_hoverRow = row;
+            if (old >= 0) ListView_RedrawItems(hwnd, old, old);
+            if (row >= 0) ListView_RedrawItems(hwnd, row, row);
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+    }
+    if (msg == WM_MOUSELEAVE && g_hoverRow >= 0) {
+        int old = g_hoverRow;
+        g_hoverRow = -1;
+        ListView_RedrawItems(hwnd, old, old);
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+static LRESULT CALLBACK ButtonSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_MOUSEMOVE && g_hoverBtn != hwnd) {
+        HWND old = g_hoverBtn;
+        g_hoverBtn = hwnd;
+        if (old) InvalidateRect(old, nullptr, FALSE);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+    }
+    if (msg == WM_MOUSELEAVE && g_hoverBtn == hwnd) {
+        g_hoverBtn = nullptr;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 static LRESULT CALLBACK SearchSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
@@ -2103,31 +2265,217 @@ static LRESULT CALLBACK SearchSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     if (msg == WM_CHAR && wp == VK_ESCAPE) return 0;
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
+static int BannerH() { return DpiScale(92); }
+static int ToolbarH() { return DpiScale(58); }
+static int StatusH() { return DpiScale(36); }
 static void LayoutMain() {
     if (!g_hwnd || !g_list) return;
     RECT cr;
     GetClientRect(g_hwnd, &cr);
     int w = cr.right, h = cr.bottom;
     if (w <= 0 || h <= 0) return;
-    int margin = DpiScale(10), gap = DpiScale(8), barH = DpiScale(36);
-    int btnW = DpiScale(112), refreshW = DpiScale(78);
-    int parts[] = {w - DpiScale(20), -1};
-    SendMessageW(g_status, SB_SETPARTS, 2, (LPARAM)parts);
-    SendMessageW(g_status, WM_SIZE, 0, 0);
-    RECT sr;
-    GetWindowRect(g_status, &sr);
-    int statusH = sr.bottom - sr.top;
-    int y = margin;
-    MoveWindow(g_btnDesktop, margin, y, btnW, barH, TRUE);
-    MoveWindow(g_btnStore, margin + btnW + gap, y, btnW, barH, TRUE);
+    int margin = DpiScale(16), gap = DpiScale(14);
+    int toolY = BannerH();
+    int ctrlH = DpiScale(38);
+    int ctrlY = toolY + (ToolbarH() - ctrlH) / 2;
+    int trackW = DpiScale(252);
+    g_trackRect = {margin, ctrlY, margin + trackW, ctrlY + ctrlH};
+    int inset = DpiScale(3);
+    int segW = (trackW - inset * 2) / 2;
+    MoveWindow(g_btnDesktop, margin + inset, ctrlY + inset, segW, ctrlH - inset * 2, TRUE);
+    MoveWindow(g_btnStore, margin + inset + segW, ctrlY + inset,
+               trackW - inset * 2 - segW, ctrlH - inset * 2, TRUE);
+    int refreshW = DpiScale(92);
     int refreshX = w - margin - refreshW;
-    MoveWindow(g_btnRefresh, refreshX, y, refreshW, barH, TRUE);
-    int searchX = margin + (btnW + gap) * 2;
+    MoveWindow(g_btnRefresh, refreshX, ctrlY, refreshW, ctrlH, TRUE);
+    int searchX = margin + trackW + gap;
     int searchW = refreshX - gap - searchX;
-    if (searchW < DpiScale(80)) searchW = DpiScale(80);
-    MoveWindow(g_search, searchX, y, searchW, barH, TRUE);
-    int listY = y + barH + DpiScale(10);
-    MoveWindow(g_list, margin, listY, w - margin * 2, h - listY - statusH - margin, TRUE);
+    if (searchW < DpiScale(120)) searchW = DpiScale(120);
+    g_searchRect = {searchX, ctrlY, searchX + searchW, ctrlY + ctrlH};
+    int editH = DpiScale(22);
+    MoveWindow(g_search, searchX + DpiScale(36), ctrlY + (ctrlH - editH) / 2,
+               searchW - DpiScale(48), editH, TRUE);
+    int cardY = toolY + ToolbarH() + DpiScale(2);
+    int cardBottom = h - StatusH() - DpiScale(10);
+    g_cardRect = {margin, cardY, w - margin, cardBottom};
+    int pad = DpiScale(6);
+    MoveWindow(g_list, g_cardRect.left + pad, g_cardRect.top + pad,
+               (g_cardRect.right - g_cardRect.left) - pad * 2,
+               (g_cardRect.bottom - g_cardRect.top) - pad * 2, TRUE);
+    if (g_status) MoveWindow(g_status, 0, h, w, 0, FALSE);
+}
+static void PaintMain(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc0 = BeginPaint(hwnd, &ps);
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    int w = cr.right, h = cr.bottom;
+    HDC dc = CreateCompatibleDC(dc0);
+    HBITMAP bmp = CreateCompatibleBitmap(dc0, w, h);
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    Palette pal = GetPalette();
+    bool dark = IsDark();
+    HBRUSH bg = CreateSolidBrush(pal.window);
+    FillRect(dc, &cr, bg);
+    DeleteObject(bg);
+    // 横幅渐变：深蓝灰 -> 暖棕 -> 暖橙
+    int bh = BannerH();
+    for (int x = 0; x < w; x++) {
+        int pct = w > 1 ? x * 100 / (w - 1) : 0;
+        COLORREF c = pct < 55 ? BlendColor(pal.banner1, pal.banner2, pct * 100 / 55)
+                              : BlendColor(pal.banner2, pal.banner3, (pct - 55) * 100 / 45);
+        HPEN pen = CreatePen(PS_SOLID, 1, c);
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, x, 0, nullptr);
+        LineTo(dc, x, bh);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+    }
+    // 科技感装饰：右上点阵 + 斜线
+    {
+        COLORREF dot = BlendColor(pal.banner3, RGB(255, 255, 255), 45);
+        HBRUSH db = CreateSolidBrush(dot);
+        int step = DpiScale(18), r = DpiScale(2);
+        for (int row = 0; row < 4; row++)
+            for (int col = 0; col < 10; col++) {
+                int cx = w - DpiScale(30) - col * step;
+                int cy = DpiScale(14) + row * step;
+                if (cx < w / 2) continue;
+                RECT dr{cx - r, cy - r, cx + r, cy + r};
+                FillRect(dc, &dr, db);
+            }
+        DeleteObject(db);
+        HPEN lp2 = CreatePen(PS_SOLID, 1, BlendColor(pal.banner2, RGB(255, 255, 255), 22));
+        HGDIOBJ op = SelectObject(dc, lp2);
+        for (int i = 0; i < 5; i++) {
+            int x0 = w - DpiScale(320) + i * DpiScale(46);
+            MoveToEx(dc, x0, bh, nullptr);
+            LineTo(dc, x0 + DpiScale(70), 0);
+        }
+        SelectObject(dc, op);
+        DeleteObject(lp2);
+    }
+    // Logo：橙色渐变圆角方块 + 白色闪电
+    {
+        int ls = DpiScale(54);
+        RECT logo{DpiScale(20), (bh - ls) / 2, DpiScale(20) + ls, (bh + ls) / 2};
+        HRGN rgn = CreateRoundRectRgn(logo.left, logo.top, logo.right + 1, logo.bottom + 1,
+                                      DpiScale(16), DpiScale(16));
+        SelectClipRgn(dc, rgn);
+        COLORREF top = BlendColor(pal.accent, RGB(255, 200, 110), 40);
+        TRIVERTEX v[2] = {{logo.left, logo.top, (COLOR16)(GetRValue(top) << 8),
+                           (COLOR16)(GetGValue(top) << 8), (COLOR16)(GetBValue(top) << 8), 0},
+                          {logo.right, logo.bottom, (COLOR16)(GetRValue(pal.accentDark) << 8),
+                           (COLOR16)(GetGValue(pal.accentDark) << 8),
+                           (COLOR16)(GetBValue(pal.accentDark) << 8), 0}};
+        GRADIENT_RECT gr{0, 1};
+        GradientFill(dc, v, 2, &gr, 1, GRADIENT_FILL_RECT_V);
+        SelectClipRgn(dc, nullptr);
+        DeleteObject(rgn);
+        int cx = (logo.left + logo.right) / 2, cy = (logo.top + logo.bottom) / 2;
+        int u = DpiScale(10);
+        POINT bolt[] = {{cx + u / 2, cy - u - u / 2}, {cx - u, cy + u / 4},
+                        {cx - u / 5, cy + u / 4}, {cx - u / 2, cy + u + u / 2},
+                        {cx + u, cy - u / 4}, {cx + u / 5, cy - u / 4}};
+        HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255));
+        HPEN wp2 = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+        HGDIOBJ ob = SelectObject(dc, wb);
+        HGDIOBJ op = SelectObject(dc, wp2);
+        Polygon(dc, bolt, 6);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(wb);
+        DeleteObject(wp2);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    int tx = DpiScale(90);
+    RECT titleRc{tx, DpiScale(16), w / 2, DpiScale(52)};
+    HGDIOBJ of = SelectObject(dc, g_fontTitle);
+    SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextW(dc, L"LuckyUninstaller", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT subRc{tx + DpiScale(2), DpiScale(52), w / 2, DpiScale(78)};
+    SelectObject(dc, g_fontSub);
+    SetTextColor(dc, RGB(255, 226, 199));
+    DrawTextW(dc, L"干净卸载 · 残留必查", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // 统计胶囊
+    {
+        unsigned long long totalKB = 0;
+        for (int idx : g_view) totalKB += g_apps[idx].sizeKB;
+        std::wstring stat = L"共 " + std::to_wstring(g_view.size()) + L" 个程序   占用 " +
+            (totalKB ? FormatSize(totalKB) : std::wstring(L"未知"));
+        SelectObject(dc, g_fontBold);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, stat.c_str(), (int)stat.size(), &sz);
+        int pw = sz.cx + DpiScale(36), ph = DpiScale(38);
+        int px = w - DpiScale(20) - pw;
+        int py = (bh - ph) / 2;
+        if (px > tx + DpiScale(300)) {
+            RECT pill{px, py, px + pw, py + ph};
+            FillRoundRect(dc, pill, ph, RGB(26, 32, 42), BlendColor(pal.banner3, RGB(255,255,255), 30));
+            SetTextColor(dc, RGB(255, 255, 255));
+            DrawTextW(dc, stat.c_str(), -1, &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+    SelectObject(dc, of);
+    // 工具栏：分段轨道 + 搜索框
+    FillRoundRect(dc, g_trackRect, DpiScale(38), pal.track, pal.track);
+    FillRoundRect(dc, g_searchRect, DpiScale(38), pal.edit, pal.border);
+    {
+        int cx = g_searchRect.left + DpiScale(19);
+        int cy = (g_searchRect.top + g_searchRect.bottom) / 2;
+        int r = DpiScale(7);
+        HPEN pen = CreatePen(PS_SOLID, DpiScale(2), pal.muted);
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+        MoveToEx(dc, cx + r - DpiScale(1), cy + r - DpiScale(1), nullptr);
+        LineTo(dc, cx + r + DpiScale(5), cy + r + DpiScale(5));
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(pen);
+    }
+    // 列表卡片：阴影 + 白底圆角 + 细边框
+    {
+        RECT sh = g_cardRect;
+        OffsetRect(&sh, 0, DpiScale(3));
+        FillRoundRect(dc, sh, DpiScale(16), pal.shadow, pal.shadow);
+        FillRoundRect(dc, g_cardRect, DpiScale(16), pal.list, pal.border);
+    }
+    // 底部状态栏
+    {
+        RECT sr{0, h - StatusH(), w, h};
+        HBRUSH sb = CreateSolidBrush(pal.statusBg);
+        FillRect(dc, &sr, sb);
+        DeleteObject(sb);
+        HPEN pen = CreatePen(PS_SOLID, 1, pal.border);
+        HGDIOBJ op = SelectObject(dc, pen);
+        MoveToEx(dc, 0, sr.top, nullptr);
+        LineTo(dc, w, sr.top);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        RECT tr{DpiScale(18), sr.top, w - DpiScale(160), h};
+        HGDIOBJ of2 = SelectObject(dc, g_fontSmall);
+        SetTextColor(dc, pal.muted);
+        DrawTextW(dc, g_statusLeft.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (!g_statusSel.empty()) {
+            SIZE sz{};
+            SelectObject(dc, g_fontBold);
+            GetTextExtentPoint32W(dc, g_statusSel.c_str(), (int)g_statusSel.size(), &sz);
+            int pw = sz.cx + DpiScale(28), ph = DpiScale(24);
+            RECT pill{w - DpiScale(16) - pw, sr.top + (StatusH() - ph) / 2,
+                      w - DpiScale(16), sr.top + (StatusH() + ph) / 2};
+            FillRoundRect(dc, pill, ph, pal.accent, pal.accentDark);
+            SetTextColor(dc, pal.onAccent);
+            DrawTextW(dc, g_statusSel.c_str(), -1, &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(dc, of2);
+    }
+    (void)dark;
+    BitBlt(dc0, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
 }
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -2141,17 +2489,17 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             0, 0, 10, 10, hwnd, (HMENU)IDM_VIEW_STORE, nullptr, nullptr);
         g_search = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, 10, 10, hwnd, (HMENU)ID_SEARCH, nullptr, nullptr);
         SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"搜索程序…");
         SendMessageW(g_search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                     MAKELPARAM(DpiScale(8), DpiScale(8)));
+                     MAKELPARAM(DpiScale(2), DpiScale(6)));
         SetWindowSubclass(g_search, SearchSubclass, 2, 0);
         g_btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             0, 0, 10, 10, hwnd, (HMENU)IDM_REFRESH, nullptr, nullptr);
         g_list = CreateWindowExW(0, WC_LISTVIEWW, L"",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS,
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
             0, 0, 10, 10, hwnd, (HMENU)ID_LIST, nullptr, nullptr);
         ListView_SetExtendedListViewStyle(g_list,
             LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -2165,8 +2513,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             col.cx = DpiScale(kColWidths[i]);
             ListView_InsertColumn(g_list, i, &col);
         }
-        g_status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+        g_status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, hwnd, (HMENU)ID_STATUS, nullptr, nullptr);
+        SetWindowSubclass(g_btnDesktop, ButtonSubclass, 3, 0);
+        SetWindowSubclass(g_btnStore, ButtonSubclass, 4, 0);
+        SetWindowSubclass(g_btnRefresh, ButtonSubclass, 5, 0);
         ApplyFonts(hwnd);
         UpdateMenuChecks();
         ApplyTheme();
@@ -2197,8 +2548,18 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         delete result;
         return 0;
     }
+    case WM_PAINT:
+        PaintMain(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = (MINMAXINFO*)lp;
+        mmi->ptMinTrackSize.x = DpiScale(860);
+        mmi->ptMinTrackSize.y = DpiScale(560);
+        return 0;
+    }
     case WM_SIZE:
         LayoutMain();
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_DPICHANGED: {
         RECT* rc = (RECT*)lp;
@@ -2213,34 +2574,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM: {
         auto* dis = (DRAWITEMSTRUCT*)lp;
         if (dis->CtlType != ODT_BUTTON) break;
-        Palette pal = GetPalette();
         bool active = (dis->CtlID == IDM_VIEW_DESKTOP && !g_storeView) ||
                       (dis->CtlID == IDM_VIEW_STORE && g_storeView);
-        bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-        COLORREF fill = active ? pal.accent : (pressed ? pal.selBg : pal.header);
-        HBRUSH brush = CreateSolidBrush(fill);
-        HPEN pen = CreatePen(PS_SOLID, 1, active ? pal.accent : pal.border);
-        HGDIOBJ oldBrush = SelectObject(dis->hDC, brush);
-        HGDIOBJ oldPen = SelectObject(dis->hDC, pen);
-        int r = DpiScale(8);
-        RoundRect(dis->hDC, dis->rcItem.left, dis->rcItem.top,
-                  dis->rcItem.right, dis->rcItem.bottom, r, r);
-        SelectObject(dis->hDC, oldBrush);
-        SelectObject(dis->hDC, oldPen);
-        DeleteObject(brush);
-        DeleteObject(pen);
-        wchar_t text[64] = L"";
-        GetWindowTextW(dis->hwndItem, text, 64);
-        SetBkMode(dis->hDC, TRANSPARENT);
-        SetTextColor(dis->hDC, active ? pal.onAccent : pal.text);
-        HGDIOBJ oldFont = SelectObject(dis->hDC, active ? g_fontBold : g_font);
-        DrawTextW(dis->hDC, text, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(dis->hDC, oldFont);
-        if (dis->itemState & ODS_FOCUS) {
-            RECT fr = dis->rcItem;
-            InflateRect(&fr, -DpiScale(3), -DpiScale(3));
-            DrawFocusRect(dis->hDC, &fr);
-        }
+        DrawRoundButton(dis, false, active);
         return TRUE;
     }
     case WM_COMMAND:
@@ -2277,7 +2613,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 rc.right -= DpiScale(4);
                 SetBkMode(draw->hdc, TRANSPARENT);
                 SetTextColor(draw->hdc, pal.muted);
-                HGDIOBJ oldFont = SelectObject(draw->hdc, g_fontBold);
+                HGDIOBJ oldFont = SelectObject(draw->hdc, g_fontHeader);
                 UINT fmt = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                            ((int)draw->dwItemSpec == 1 ? DT_RIGHT : DT_LEFT);
                 DrawTextW(draw->hdc, label.c_str(), -1, &rc, fmt);
@@ -2303,21 +2639,60 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (change->uChanged & LVIF_STATE) UpdateStatus();
             } else if (hdr->code == NM_CUSTOMDRAW) {
                 auto* draw = (NMLVCUSTOMDRAW*)lp;
+                Palette pal = GetPalette();
                 if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                    Palette pal = GetPalette();
-                    int idx = (int)draw->nmcd.lItemlParam;
                     bool selected = (draw->nmcd.uItemState & CDIS_SELECTED) != 0;
-                    if (selected) {
-                        draw->clrTextBk = pal.selBg;
-                        draw->clrText = pal.selText;
-                    } else {
-                        draw->clrTextBk = (draw->nmcd.dwItemSpec % 2) ? pal.alt : pal.list;
+                    bool hover = (int)draw->nmcd.dwItemSpec == g_hoverRow;
+                    draw->clrTextBk = selected ? pal.selBg
+                                      : hover ? pal.hover
+                                      : (draw->nmcd.dwItemSpec % 2) ? pal.alt : pal.list;
+                    draw->clrText = pal.text;
+                    return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                }
+                if (draw->nmcd.dwDrawStage == (CDDS_SUBITEM | CDDS_ITEMPREPAINT)) {
+                    int col = draw->iSubItem;
+                    if (col == 0) {
+                        SelectObject(draw->nmcd.hdc, g_fontBold);
                         draw->clrText = pal.text;
-                        if (idx >= 0 && idx < (int)g_apps.size() && g_apps[idx].recent)
-                            draw->clrText = pal.recent;
+                    } else if (col == 1) {
+                        SelectObject(draw->nmcd.hdc, g_fontNum);
+                        draw->clrText = pal.muted;
+                    } else {
+                        SelectObject(draw->nmcd.hdc, g_font);
+                        draw->clrText = pal.muted;
                     }
                     return CDRF_NEWFONT;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+                    RECT rc = draw->nmcd.rc;
+                    bool selected = (draw->nmcd.uItemState & CDIS_SELECTED) != 0;
+                    if (selected) {
+                        RECT bar{rc.left, rc.top, rc.left + DpiScale(4), rc.bottom};
+                        HBRUSH b = CreateSolidBrush(pal.accent);
+                        FillRect(draw->nmcd.hdc, &bar, b);
+                        DeleteObject(b);
+                    }
+                    int idx = (int)draw->nmcd.lItemlParam;
+                    if (idx >= 0 && idx < (int)g_apps.size() && g_apps[idx].recent) {
+                        RECT label{};
+                        ListView_GetItemRect(g_list, (int)draw->nmcd.dwItemSpec, &label, LVIR_LABEL);
+                        int pw = DpiScale(26), ph = DpiScale(18);
+                        int px = label.right + DpiScale(8);
+                        int colW = ListView_GetColumnWidth(g_list, 0);
+                        if (px + pw < rc.left + colW) {
+                            RECT pill{px, rc.top + ((rc.bottom - rc.top) - ph) / 2,
+                                      px + pw, rc.top + ((rc.bottom - rc.top) + ph) / 2};
+                            FillRoundRect(draw->nmcd.hdc, pill, ph, pal.accent, pal.accentDark);
+                            SetBkMode(draw->nmcd.hdc, TRANSPARENT);
+                            SetTextColor(draw->nmcd.hdc, pal.onAccent);
+                            HGDIOBJ of = SelectObject(draw->nmcd.hdc, g_fontSmall);
+                            DrawTextW(draw->nmcd.hdc, L"新", -1, &pill,
+                                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            SelectObject(draw->nmcd.hdc, of);
+                        }
+                    }
+                    return CDRF_DODEFAULT;
                 }
             }
         }
@@ -2344,12 +2719,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkColor((HDC)wp, pal.window);
         return (LRESULT)(g_bgBrush ? g_bgBrush : (HBRUSH)(COLOR_WINDOW + 1));
     }
-    case WM_ERASEBKGND: {
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        FillRect((HDC)wp, &rc, g_bgBrush ? g_bgBrush : (HBRUSH)(COLOR_WINDOW + 1));
+    case WM_ERASEBKGND:
         return 1;
-    }
     case WM_SETTINGCHANGE:
         if (g_darkMode == 0) ApplyTheme();
         return 0;
@@ -2445,7 +2816,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     wcAbout.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassExW(&wcAbout);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, kAppName,
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(960), DpiScale(660),
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, DpiScale(1080), DpiScale(720),
         nullptr, BuildMenu(), inst, nullptr);
     if (!hwnd) return 1;
     ShowWindow(hwnd, show);
