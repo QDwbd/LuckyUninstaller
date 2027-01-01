@@ -32,7 +32,7 @@ target_link_libraries(LuckyUninstaller PRIVATE comctl32 comdlg32 shell32 advapi3
 if(MSVC)
     set_property(TARGET LuckyUninstaller PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(LuckyUninstaller PRIVATE /O1 /GL /Gy /utf-8 /W3)
-    target_link_options(LuckyUninstaller PRIVATE /OPT:REF /OPT:ICF /LTCG)
+    target_link_options(LuckyUninstaller PRIVATE /OPT:REF /OPT:ICF /LTCG /MANIFEST:NO)
 else()
     target_compile_options(LuckyUninstaller PRIVATE -Os -ffunction-sections -fdata-sections)
     target_link_options(LuckyUninstaller PRIVATE -static -s -municode -Wl,--gc-sections)
