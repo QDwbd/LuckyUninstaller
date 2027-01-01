@@ -1,6 +1,8 @@
 #include <windows.h>
 
-1 24 "app.manifest"
+@APP_ICON_LINE@
+
+1 24 "@CMAKE_CURRENT_SOURCE_DIR@/src/app.manifest"
 
 1 ACCELERATORS
 BEGIN
@@ -8,8 +10,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,1,1,0
+PRODUCTVERSION 0,1,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -21,13 +23,13 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "QDwbd"
-            VALUE "FileDescription", "LuckyUninstaller 轻量卸载工具"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileDescription", "LuckyUninstaller"
+            VALUE "FileVersion", "0.1.1.0"
             VALUE "InternalName", "LuckyUninstaller"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "LuckyUninstaller.exe"
             VALUE "ProductName", "LuckyUninstaller"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.1.1.0"
         END
     END
     BLOCK "VarFileInfo"

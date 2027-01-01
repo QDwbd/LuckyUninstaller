@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <cwctype>
 #include <atomic>
+#include <shlwapi.h>
 #include <set>
+#include <utility>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "comctl32.lib")
@@ -31,17 +33,18 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shlwapi.lib")
 #endif
 
 static const wchar_t* kAppName = L"LuckyUninstaller";
-static const wchar_t* kVersion = L"0.1.0";
+static const wchar_t* kVersion = L"0.1.1";
 
 struct App {
     std::wstring name, version, publisher, installDir, uninstallString, modifyPath;
     std::wstring displayIcon, installDate, regFullPath, keyName, packageFullName;
     HKEY root = nullptr;
     REGSAM view = 0;
-    DWORD sizeKB = 0;
+    unsigned long long sizeKB = 0;
     bool isStore = false;
     bool recent = false;
 };
@@ -66,11 +69,15 @@ static int g_sortCol = 0;
 static bool g_sortAsc = true;
 static HFONT g_font = nullptr;
 static HBRUSH g_bgBrush = nullptr;
+static const int kColWidths[] = {340, 100, 110, 180, 120};
+static std::atomic<int> g_loadGen{0};
+#define WM_APP_SIZE_DONE (WM_APP + 10)
 
 enum {
     ID_SEARCH = 1001, ID_LIST, ID_STATUS,
     IDM_EXPORT = 2001, IDM_EXIT, IDM_UNINSTALL, IDM_MODIFY, IDM_FORCE, IDM_FORCE_BATCH,
-    IDM_REMOVE_ENTRY, IDM_OPEN_DIR, IDM_OPEN_REG, IDM_WEB_SEARCH, IDM_REFRESH,
+    IDM_REMOVE_ENTRY, IDM_REMOVE_BATCH, IDM_OPEN_DIR, IDM_OPEN_REG, IDM_WEB_SEARCH, IDM_REFRESH,
+    IDM_RESET_COLS,
     IDM_VIEW_DESKTOP, IDM_VIEW_STORE, IDM_DARK_SYSTEM, IDM_DARK_LIGHT, IDM_DARK_DARK,
     IDM_ABOUT, IDM_GITHUB
 };
@@ -161,7 +168,9 @@ static bool IsProtectedPath(const std::wstring& raw) {
     for (wchar_t c : p) if (c == L'\\') depth++;
     return depth < 2;
 }
+static std::atomic<bool> g_deleteCancel{false};
 static bool DeleteTree(const std::wstring& raw) {
+    if (g_deleteCancel) return false;
     std::wstring p = Trim(raw);
     if (p.empty() || IsProtectedPath(p) || !PathExists(p)) return false;
     DWORD attr = GetFileAttributesW(p.c_str());
@@ -175,19 +184,44 @@ static bool DeleteTree(const std::wstring& raw) {
         do {
             if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L".."))
                 DeleteTree(p + L"\\" + fd.cFileName);
+            if (g_deleteCancel) break;
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
     SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
     return RemoveDirectoryW(p.c_str()) != FALSE;
 }
-static std::wstring FormatSize(DWORD kb) {
+static std::wstring FormatSize(unsigned long long kb) {
     if (!kb) return L"";
     wchar_t buf[64];
-    if (kb < 1024) swprintf(buf, 64, L"%lu KB", kb);
+    if (kb < 1024) swprintf(buf, 64, L"%llu KB", kb);
     else if (kb < 1024 * 1024) swprintf(buf, 64, L"%.1f MB", kb / 1024.0);
     else swprintf(buf, 64, L"%.2f GB", kb / 1048576.0);
     return buf;
+}
+static unsigned long long DirSizeKB(const std::wstring& root) {
+    unsigned long long bytes = 0;
+    long long files = 0;
+    std::vector<std::wstring> stack{root};
+    while (!stack.empty()) {
+        std::wstring dir = stack.back();
+        stack.pop_back();
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                stack.push_back(dir + L"\\" + fd.cFileName);
+            } else {
+                bytes += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                if (++files > 500000) { FindClose(h); return 0; }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return (bytes + 1023) / 1024;
 }
 static std::wstring FormatDate(const std::wstring& d) {
     if (d.size() == 8 && std::all_of(d.begin(), d.end(), [](wchar_t c) { return iswdigit(c); }))
@@ -271,6 +305,69 @@ static std::wstring PrettyPackageName(const std::wstring& full) {
     }
     return out;
 }
+
+static std::wstring XmlUnescape(std::wstring v) {
+    struct E { const wchar_t* from; wchar_t to; };
+    for (auto e : {E{L"&lt;", L'<'}, E{L"&gt;", L'>'}, E{L"&quot;", L'"'}, E{L"&apos;", L'\''}, E{L"&amp;", L'&'}}) {
+        size_t pos;
+        while ((pos = v.find(e.from)) != std::wstring::npos) v.replace(pos, wcslen(e.from), 1, e.to);
+    }
+    return Trim(v);
+}
+static std::wstring ManifestValue(const std::wstring& dir, const wchar_t* tag) {
+    if (dir.empty()) return L"";
+    HANDLE f = CreateFileW((dir + L"\\AppxManifest.xml").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    LARGE_INTEGER sz;
+    std::string raw;
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart < 4 * 1024 * 1024) {
+        raw.resize((size_t)sz.QuadPart);
+        DWORD read = 0;
+        ReadFile(f, &raw[0], (DWORD)raw.size(), &read, nullptr);
+        raw.resize(read);
+    }
+    CloseHandle(f);
+    if (raw.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (!n) return L"";
+    std::wstring xml(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &xml[0], n);
+    std::wstring open = std::wstring(L"<") + tag + L">";
+    std::wstring close = std::wstring(L"</") + tag + L">";
+    size_t a = xml.find(open);
+    if (a == std::wstring::npos) return L"";
+    a += open.size();
+    size_t b = xml.find(close, a);
+    if (b == std::wstring::npos) return L"";
+    return XmlUnescape(xml.substr(a, b - a));
+}
+static std::wstring ResolveIndirect(const std::wstring& value, const std::wstring& packageFullName) {
+    if (!StartsWithI(value, L"ms-resource")) return value;
+    std::wstring key = value.substr(11);
+    while (!key.empty() && (key[0] == L':' || key[0] == L'/')) key.erase(key.begin());
+    std::wstring identity = packageFullName.substr(0, packageFullName.find(L'_'));
+    std::wstring candidates[] = {
+        value,
+        L"@{" + packageFullName + L"?ms-resource://" + identity + L"/Resources/" + key + L"}",
+        L"@{" + packageFullName + L"?ms-resource:///" + key + L"}",
+    };
+    for (auto& c : candidates) {
+        wchar_t buf[512] = L"";
+        if (SUCCEEDED(SHLoadIndirectString(c.c_str(), buf, 512, nullptr)) && buf[0] &&
+            !StartsWithI(buf, L"ms-resource"))
+            return buf;
+    }
+    return L"";
+}
+static std::wstring FileTimeToDate(FILETIME ft) {
+    FILETIME local;
+    SYSTEMTIME st;
+    if (!FileTimeToLocalFileTime(&ft, &local) || !FileTimeToSystemTime(&local, &st)) return L"";
+    wchar_t buf[16];
+    swprintf(buf, 16, L"%04d%02d%02d", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
 static void EnumerateStore(std::vector<App>& out) {
     const wchar_t* sub = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
     HKEY key;
@@ -295,8 +392,31 @@ static void EnumerateStore(std::vector<App>& out) {
             if (first != std::wstring::npos && second != std::wstring::npos)
                 app.version = name.substr(first + 1, second - first - 1);
             app.publisher = RegStr(subkey, L"PublisherDisplayName");
-            if (StartsWithI(app.publisher, L"ms-resource")) app.publisher.clear();
             app.installDir = RegStr(subkey, L"PackageRootFolder");
+            if (StartsWithI(app.name, L"ms-resource") || app.name == PrettyPackageName(name)) {
+                std::wstring resolved = ResolveIndirect(RegStr(subkey, L"DisplayName"), name);
+                if (resolved.empty()) {
+                    std::wstring mv = ManifestValue(app.installDir, L"DisplayName");
+                    resolved = ResolveIndirect(mv, name);
+                }
+                if (!resolved.empty()) app.name = resolved;
+            }
+            if (StartsWithI(app.publisher, L"ms-resource")) {
+                std::wstring resolved = ResolveIndirect(app.publisher, name);
+                if (resolved.empty())
+                    resolved = ResolveIndirect(ManifestValue(app.installDir, L"PublisherDisplayName"), name);
+                app.publisher = resolved;
+            }
+            FILETIME keyTime{};
+            if (RegQueryInfoKeyW(subkey, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, nullptr, nullptr, nullptr, &keyTime) == ERROR_SUCCESS)
+                app.installDate = FileTimeToDate(keyTime);
+            if (app.installDate.empty() && !app.installDir.empty()) {
+                WIN32_FILE_ATTRIBUTE_DATA fad;
+                if (GetFileAttributesExW(app.installDir.c_str(), GetFileExInfoStandard, &fad))
+                    app.installDate = FileTimeToDate(fad.ftLastWriteTime);
+            }
+            app.recent = IsRecent(app.installDate);
             app.displayIcon = RegStr(subkey, L"Logo");
             app.root = HKEY_CURRENT_USER;
             app.keyName = name;
@@ -341,10 +461,10 @@ static HICON LoadAppIcon(const App& app, int size) {
             HICON icon = (HICON)LoadImageW(nullptr, path.c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE);
             if (icon) return icon;
         }
-        HICON large = nullptr, small = nullptr;
-        if (ExtractIconExW(path.c_str(), index, &large, &small, 1) > 0) {
-            if (large) DestroyIcon(large);
-            if (small) return small;
+        HICON largeIcon = nullptr, smallIcon = nullptr;
+        if (ExtractIconExW(path.c_str(), index, &largeIcon, &smallIcon, 1) > 0) {
+            if (largeIcon) DestroyIcon(largeIcon);
+            if (smallIcon) return smallIcon;
         }
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON) && sfi.hIcon)
@@ -387,6 +507,20 @@ static bool IsDark() {
     }
     return light == 0;
 }
+static void ApplyMenuTheme() {
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    using SetModeFn = int (WINAPI*)(int);
+    using FlushFn = void (WINAPI*)();
+    using AllowFn = BOOL (WINAPI*)(HWND, BOOL);
+    auto setMode = (SetModeFn)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    auto flush = (FlushFn)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    auto allow = (AllowFn)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+    if (setMode) setMode(g_darkMode == 2 ? 2 : g_darkMode == 1 ? 3 : 0);
+    if (allow && g_hwnd) allow(g_hwnd, IsDark() ? TRUE : FALSE);
+    if (flush) flush();
+    if (g_hwnd) DrawMenuBar(g_hwnd);
+}
 static void ApplyTheme() {
     bool dark = IsDark();
     BOOL value = dark ? TRUE : FALSE;
@@ -397,6 +531,7 @@ static void ApplyTheme() {
     ListView_SetTextBkColor(g_list, dark ? RGB(32, 32, 32) : GetSysColor(COLOR_WINDOW));
     ListView_SetTextColor(g_list, dark ? RGB(240, 240, 240) : GetSysColor(COLOR_WINDOWTEXT));
     SetWindowTheme(g_list, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    ApplyMenuTheme();
     InvalidateRect(g_hwnd, nullptr, TRUE);
 }
 
@@ -414,8 +549,53 @@ static int CompareApps(int a, int b) {
     if (r == 0) r = _wcsicmp(x.name.c_str(), y.name.c_str());
     return g_sortAsc ? r : -r;
 }
+static void UpdateStatus() {
+    unsigned long long totalKB = 0;
+    for (int idx : g_view) totalKB += g_apps[idx].sizeKB;
+    wchar_t query[256] = L"";
+    if (g_search) GetWindowTextW(g_search, query, 256);
+    wchar_t status[256];
+    if (Trim(query).empty())
+        swprintf(status, 256, L"共 %zu 个程序，占用 %s", g_view.size(),
+                 totalKB ? FormatSize(totalKB).c_str() : L"未知");
+    else
+        swprintf(status, 256, L"匹配 %zu / 共 %zu 个程序，占用 %s", g_view.size(), g_apps.size(),
+                 totalKB ? FormatSize(totalKB).c_str() : L"未知");
+    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)status);
+}
+struct SizeJob {
+    int gen;
+    std::vector<std::pair<int, std::wstring>> items;
+};
+struct SizeResult {
+    int gen;
+    std::vector<std::pair<int, unsigned long long>> sizes;
+};
+static DWORD WINAPI SizeThread(void* param) {
+    auto* job = (SizeJob*)param;
+    auto* result = new SizeResult{job->gen, {}};
+    for (auto& it : job->items) {
+        if (job->gen != g_loadGen.load()) break;
+        unsigned long long kb = DirSizeKB(it.second);
+        if (kb) result->sizes.push_back({it.first, kb});
+    }
+    delete job;
+    if (!PostMessageW(g_hwnd, WM_APP_SIZE_DONE, 0, (LPARAM)result)) delete result;
+    return 0;
+}
+static void StartSizeCalc() {
+    auto* job = new SizeJob{g_loadGen.load(), {}};
+    for (int i = 0; i < (int)g_apps.size(); i++)
+        if (!g_apps[i].sizeKB && !g_apps[i].installDir.empty() && PathExists(g_apps[i].installDir))
+            job->items.push_back({i, g_apps[i].installDir});
+    if (job->items.empty()) { delete job; return; }
+    HANDLE t = CreateThread(nullptr, 0, SizeThread, job, 0, nullptr);
+    if (t) CloseHandle(t);
+    else delete job;
+}
 static void RefreshList(bool reload) {
     if (reload) {
+        g_loadGen++;
         g_apps.clear();
         if (g_storeView) EnumerateStore(g_apps);
         else EnumerateDesktop(g_apps);
@@ -456,10 +636,9 @@ static void RefreshList(bool reload) {
         ListView_SetItemText(g_list, row, 3, const_cast<LPWSTR>(app.publisher.c_str()));
         ListView_SetItemText(g_list, row, 4, const_cast<LPWSTR>(app.version.c_str()));
     }
-    wchar_t status[128];
-    swprintf(status, 128, L"共 %zu 个程序", g_view.size());
-    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)status);
+    UpdateStatus();
     SetWindowTextW(g_hwnd, g_storeView ? L"LuckyUninstaller - 商店应用" : L"LuckyUninstaller");
+    if (reload) StartSizeCalc();
 }
 static std::vector<int> SelectedApps() {
     std::vector<int> out;
@@ -793,12 +972,39 @@ static std::vector<Leftover> CollectLeftovers(const std::vector<App>& apps) {
 }
 
 struct LeftoverDlg {
-    HWND hwnd = nullptr, list = nullptr, okBtn = nullptr, label = nullptr;
+    HWND hwnd = nullptr, list = nullptr, okBtn = nullptr, cancelBtn = nullptr, label = nullptr;
     std::vector<App> apps;
     std::vector<Leftover> items;
+    std::vector<int> deleteQueue;
+    HANDLE worker = nullptr;
     bool scanning = true;
+    bool deleting = false;
+    bool closeAfter = false;
     bool done = false;
 };
+#define WM_APP_DELETE_PROGRESS (WM_APP + 3)
+#define WM_APP_DELETE_DONE (WM_APP + 4)
+static DWORD WINAPI DeleteThread(void* param) {
+    auto* dlg = (LeftoverDlg*)param;
+    int deleted = 0, failed = 0, doneCount = 0;
+    for (int i : dlg->deleteQueue) {
+        if (g_deleteCancel) break;
+        auto& item = dlg->items[i];
+        bool ok = false;
+        if (item.type == 1)
+            ok = RegDeleteTreeW(item.root, item.subkey.c_str()) == ERROR_SUCCESS;
+        else if (!IsProtectedPath(item.path))
+            ok = DeleteTree(item.path);
+        if (ok) deleted++; else if (!g_deleteCancel) failed++;
+        doneCount++;
+        PostMessageW(dlg->hwnd, WM_APP_DELETE_PROGRESS, (WPARAM)doneCount,
+                     (LPARAM)dlg->deleteQueue.size());
+    }
+    int skipped = (int)dlg->deleteQueue.size() - deleted - failed;
+    PostMessageW(dlg->hwnd, WM_APP_DELETE_DONE, (WPARAM)deleted,
+                 (LPARAM)((failed << 16) | (skipped & 0xFFFF)));
+    return 0;
+}
 static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* dlg = (LeftoverDlg*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
@@ -821,7 +1027,7 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         ListView_InsertColumn(dlg->list, 1, &col);
         dlg->okBtn = CreateWindowExW(0, L"BUTTON", L"停止扫描", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
                                      420, 368, 110, 30, hwnd, (HMENU)1, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE,
+        dlg->cancelBtn = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE,
                         542, 368, 110, 30, hwnd, (HMENU)2, nullptr, nullptr);
         for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
             SendMessageW(child, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -836,6 +1042,7 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_APP + 1: {
         dlg->scanning = false;
+        if (dlg->worker) { CloseHandle(dlg->worker); dlg->worker = nullptr; }
         if (dlg->items.empty()) {
             SetWindowTextW(dlg->label, L"未发现残留。");
             SetWindowTextW(dlg->okBtn, L"关闭");
@@ -857,8 +1064,36 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         return 0;
     }
+    case WM_APP_DELETE_PROGRESS: {
+        std::wstring text = L"正在删除残留… " + std::to_wstring((int)wp) + L" / " +
+                            std::to_wstring((int)lp);
+        SetWindowTextW(dlg->label, text.c_str());
+        return 0;
+    }
+    case WM_APP_DELETE_DONE: {
+        dlg->deleting = false;
+        int deleted = (int)wp;
+        int failed = (int)(lp >> 16);
+        int skipped = (int)(lp & 0xFFFF);
+        wchar_t msg[256];
+        if (skipped > 0)
+            swprintf(msg, 256, L"已停止。已删除 %d 项，失败 %d 项，未删除 %d 项。", deleted, failed, skipped);
+        else
+            swprintf(msg, 256, L"已删除 %d 项，失败 %d 项。", deleted, failed);
+        MessageBoxW(hwnd, msg, kAppName, MB_OK | MB_ICONINFORMATION);
+        dlg->done = true;
+        DestroyWindow(hwnd);
+        return 0;
+    }
     case WM_COMMAND:
         if (LOWORD(wp) == 2 || LOWORD(wp) == IDCANCEL) {
+            if (dlg->deleting) {
+                g_deleteCancel = true;
+                SetWindowTextW(dlg->label, L"正在停止删除…");
+                EnableWindow(dlg->okBtn, FALSE);
+                EnableWindow(dlg->cancelBtn, FALSE);
+                return 0;
+            }
             g_scanCancel = true;
             dlg->done = true;
             DestroyWindow(hwnd);
@@ -871,27 +1106,44 @@ static LRESULT CALLBACK LeftoverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 EnableWindow(dlg->okBtn, FALSE);
                 return 0;
             }
-            int deleted = 0, failed = 0;
-            for (int i = 0; i < (int)dlg->items.size(); i++) {
-                if (!ListView_GetCheckState(dlg->list, i)) continue;
-                auto& item = dlg->items[i];
-                bool ok = false;
-                if (item.type == 1) {
-                    ok = RegDeleteTreeW(item.root, item.subkey.c_str()) == ERROR_SUCCESS;
-                } else if (!IsProtectedPath(item.path)) {
-                    ok = DeleteTree(item.path);
-                }
-                if (ok) deleted++; else failed++;
+            if (dlg->deleting) {
+                g_deleteCancel = true;
+                SetWindowTextW(dlg->label, L"正在停止删除…");
+                EnableWindow(dlg->okBtn, FALSE);
+                EnableWindow(dlg->cancelBtn, FALSE);
+                return 0;
             }
-            wchar_t msg[256];
-            swprintf(msg, 256, L"已删除 %d 项，失败 %d 项。", deleted, failed);
-            MessageBoxW(hwnd, msg, kAppName, MB_OK | MB_ICONINFORMATION);
-            dlg->done = true;
-            DestroyWindow(hwnd);
+            dlg->deleteQueue.clear();
+            for (int i = 0; i < (int)dlg->items.size(); i++)
+                if (ListView_GetCheckState(dlg->list, i)) dlg->deleteQueue.push_back(i);
+            if (dlg->deleteQueue.empty()) {
+                MessageBoxW(hwnd, L"没有勾选任何项。", kAppName, MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            g_deleteCancel = false;
+            dlg->deleting = true;
+            SetWindowTextW(dlg->okBtn, L"停止删除");
+            EnableWindow(dlg->list, FALSE);
+            std::wstring text = L"正在删除残留… 0 / " + std::to_wstring(dlg->deleteQueue.size());
+            SetWindowTextW(dlg->label, text.c_str());
+            dlg->worker = CreateThread(nullptr, 0, DeleteThread, dlg, 0, nullptr);
+            if (!dlg->worker) {
+                dlg->deleting = false;
+                EnableWindow(dlg->list, TRUE);
+                SetWindowTextW(dlg->okBtn, L"删除选中");
+                MessageBoxW(hwnd, L"无法启动删除线程。", kAppName, MB_OK | MB_ICONERROR);
+            }
             return 0;
         }
         break;
     case WM_CLOSE:
+        if (dlg->deleting) {
+            g_deleteCancel = true;
+            SetWindowTextW(dlg->label, L"正在停止删除…");
+            EnableWindow(dlg->okBtn, FALSE);
+            EnableWindow(dlg->cancelBtn, FALSE);
+            return 0;
+        }
         g_scanCancel = true;
         dlg->done = true;
         DestroyWindow(hwnd);
@@ -918,7 +1170,8 @@ static void ScanAndShowLeftovers(const std::vector<App>& apps) {
     if (!hwnd) return;
     EnableWindow(g_hwnd, FALSE);
     ShowWindow(hwnd, SW_SHOW);
-    HANDLE thread = CreateThread(nullptr, 0, ScanThread, &dlg, 0, nullptr);
+    g_deleteCancel = false;
+    dlg.worker = CreateThread(nullptr, 0, ScanThread, &dlg, 0, nullptr);
     MSG msg;
     while (!dlg.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(hwnd, &msg)) {
@@ -926,9 +1179,9 @@ static void ScanAndShowLeftovers(const std::vector<App>& apps) {
             DispatchMessageW(&msg);
         }
     }
-    if (thread) {
-        WaitForSingleObject(thread, 5000);
-        CloseHandle(thread);
+    if (dlg.worker) {
+        WaitForSingleObject(dlg.worker, 5000);
+        CloseHandle(dlg.worker);
     }
     EnableWindow(g_hwnd, TRUE);
     SetForegroundWindow(g_hwnd);
@@ -951,6 +1204,7 @@ static void ShowContextMenu(HWND hwnd, int x, int y) {
         AppendMenuW(menu, MF_STRING, IDM_FORCE, L"强制删除(&F)");
         AppendMenuW(menu, MF_STRING, IDM_FORCE_BATCH, L"批量强制删除(&B)");
         AppendMenuW(menu, MF_STRING, IDM_REMOVE_ENTRY, L"删除条目(&R)");
+        AppendMenuW(menu, MF_STRING, IDM_REMOVE_BATCH, L"批量删除条目(&E)");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"打开安装目录(&O)");
@@ -1005,6 +1259,26 @@ static void HandleCommand(int id) {
             }
         }
         break;
+    case IDM_REMOVE_BATCH: {
+        if (g_storeView || sel.empty()) break;
+        std::wstring msg = L"只删除选中的 " + std::to_wstring(sel.size()) +
+            L" 个程序的卸载条目，不删除程序文件。确定吗？";
+        if (MessageBoxW(g_hwnd, msg.c_str(), kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) break;
+        int okCount = 0, failCount = 0;
+        for (int i : sel) {
+            if (DeleteUninstallKey(g_apps[i])) okCount++; else failCount++;
+        }
+        RefreshList(true);
+        if (failCount) {
+            wchar_t buf[128];
+            swprintf(buf, 128, L"已删除 %d 个条目，失败 %d 个。", okCount, failCount);
+            MessageBoxW(g_hwnd, buf, kAppName, MB_OK | MB_ICONINFORMATION);
+        }
+        break;
+    }
+    case IDM_RESET_COLS:
+        for (int i = 0; i < 5; i++) ListView_SetColumnWidth(g_list, i, kColWidths[i]);
+        break;
     case IDM_OPEN_DIR:
         if (first()) {
             if (!first()->installDir.empty() && PathExists(first()->installDir))
@@ -1041,6 +1315,14 @@ static LRESULT CALLBACK ListSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, 
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
+static LRESULT CALLBACK SearchSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        SetWindowTextW(hwnd, L"");
+        return 0;
+    }
+    if (msg == WM_CHAR && wp == VK_ESCAPE) return 0;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -1048,6 +1330,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 8, 8, 400, 26, hwnd, (HMENU)ID_SEARCH, nullptr, nullptr);
         SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"搜索程序名称或发布者…");
+        SetWindowSubclass(g_search, SearchSubclass, 2, 0);
         g_list = CreateWindowExW(0, WC_LISTVIEWW, L"",
             WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS,
             8, 42, 800, 500, hwnd, (HMENU)ID_LIST, nullptr, nullptr);
@@ -1055,7 +1338,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
         SetWindowSubclass(g_list, ListSubclass, 1, 0);
         const wchar_t* cols[] = {L"名称", L"大小", L"安装日期", L"发布者", L"版本"};
-        int widths[] = {340, 100, 110, 180, 120};
+        const int* widths = kColWidths;
         for (int i = 0; i < 5; i++) {
             LVCOLUMNW col{};
             col.mask = LVCF_TEXT | LVCF_WIDTH | (i == 1 ? LVCF_FMT : 0);
@@ -1071,6 +1354,29 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UpdateMenuChecks();
         ApplyTheme();
         RefreshList(true);
+        return 0;
+    }
+    case WM_APP_SIZE_DONE: {
+        auto* result = (SizeResult*)lp;
+        if (result->gen == g_loadGen.load()) {
+            for (auto& kv : result->sizes) {
+                int idx = kv.first;
+                if (idx < 0 || idx >= (int)g_apps.size() || g_apps[idx].sizeKB) continue;
+                g_apps[idx].sizeKB = kv.second;
+                for (int row = 0; row < ListView_GetItemCount(g_list); row++) {
+                    LVITEMW item{};
+                    item.mask = LVIF_PARAM;
+                    item.iItem = row;
+                    if (ListView_GetItem(g_list, &item) && (int)item.lParam == idx) {
+                        std::wstring size = FormatSize(kv.second);
+                        ListView_SetItemText(g_list, row, 1, const_cast<LPWSTR>(size.c_str()));
+                        break;
+                    }
+                }
+            }
+            UpdateStatus();
+        }
+        delete result;
         return 0;
     }
     case WM_SIZE: {
@@ -1160,6 +1466,7 @@ static HMENU BuildMenu() {
     AppendMenuW(action, MF_STRING, IDM_FORCE, L"强制删除(&F)");
     AppendMenuW(action, MF_STRING, IDM_FORCE_BATCH, L"批量强制删除(&B)");
     AppendMenuW(action, MF_STRING, IDM_REMOVE_ENTRY, L"删除条目(&R)");
+    AppendMenuW(action, MF_STRING, IDM_REMOVE_BATCH, L"批量删除条目(&E)");
     AppendMenuW(action, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(action, MF_STRING, IDM_OPEN_DIR, L"打开安装目录(&O)");
     AppendMenuW(action, MF_STRING, IDM_OPEN_REG, L"定位注册表项(&G)");
@@ -1176,6 +1483,7 @@ static HMENU BuildMenu() {
     AppendMenuW(dark, MF_STRING, IDM_DARK_LIGHT, L"浅色");
     AppendMenuW(dark, MF_STRING, IDM_DARK_DARK, L"深色");
     AppendMenuW(view, MF_POPUP, (UINT_PTR)dark, L"外观");
+    AppendMenuW(view, MF_STRING, IDM_RESET_COLS, L"重置列(&C)");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)view, L"视图(&V)");
     HMENU help = CreatePopupMenu();
     AppendMenuW(help, MF_STRING, IDM_GITHUB, L"GitHub 项目主页");
@@ -1189,22 +1497,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     InitCommonControlsEx(&icc);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     LoadSettings();
+    ApplyMenuTheme();
     NONCLIENTMETRICSW ncm{sizeof(ncm)};
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
     g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-    WNDCLASSW wc{};
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = MainProc;
     wc.hInstance = inst;
     wc.lpszClassName = L"LuckyUninstallerMain";
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassW(&wc);
-    WNDCLASSW lc{};
+    RegisterClassExW(&wc);
+    WNDCLASSEXW lc{};
+    lc.cbSize = sizeof(lc);
     lc.lpfnWndProc = LeftoverProc;
     lc.hInstance = inst;
     lc.lpszClassName = L"LuckyLeftover";
+    lc.hIcon = wc.hIcon;
+    lc.hIconSm = wc.hIconSm;
     lc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassW(&lc);
+    RegisterClassExW(&lc);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, kAppName,
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 920, 640,
         nullptr, BuildMenu(), inst, nullptr);
