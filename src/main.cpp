@@ -516,10 +516,78 @@ static std::wstring FileTimeToDate(FILETIME ft) {
     swprintf(buf, 16, L"%04d%02d%02d", st.wYear, st.wMonth, st.wDay);
     return buf;
 }
+
+static bool ManifestIsFramework(const std::wstring& xml) {
+    std::wstring v = Lower(Trim(ManifestValue(xml, L"Framework")));
+    return v == L"true" || v == L"1";
+}
+static bool IsKnownFrameworkIdentity(const std::wstring& identity) {
+    std::wstring id = Lower(identity);
+    static const wchar_t* prefixes[] = {
+        L"microsoft.net.native.", L"microsoft.vclibs.", L"microsoft.ui.xaml.",
+        L"microsoft.windowsappruntime.", L"microsoft.winappruntime.",
+        L"microsoft.winjs.", L"microsoft.advertising.xaml",
+        L"microsoft.services.store.engagement", L"microsoft.directx.",
+        L"microsoft.printdialog", L"microsoft.windows.printdialog",
+        L"microsoft.xboxgamecallableui", L"microsoft.immersivecontrolpanel",
+    };
+    for (auto* pre : prefixes)
+        if (StartsWithI(id, pre)) return true;
+    return false;
+}
+struct StoreAppEntry {
+    std::wstring name;
+    std::wstring logo;
+};
+static std::vector<StoreAppEntry> ManifestApplications(const std::wstring& xml,
+                                                       const std::wstring& packageFullName,
+                                                       const std::wstring& installDir) {
+    std::vector<StoreAppEntry> entries;
+    if (xml.empty()) return entries;
+    const std::wstring needle = L"<Application";
+    size_t pos = 0;
+    while ((pos = xml.find(needle, pos)) != std::wstring::npos && entries.size() < 6) {
+        size_t after = pos + needle.size();
+        if (after < xml.size() && (iswspace(xml[after]) || xml[after] == L'>' || xml[after] == L'/')) {
+            size_t openEnd = xml.find(L'>', after);
+            if (openEnd == std::wstring::npos) break;
+            size_t blockEnd = openEnd + 1;
+            if (openEnd == 0 || xml[openEnd - 1] != L'/') {
+                size_t close = xml.find(L"</Application>", openEnd);
+                if (close != std::wstring::npos) blockEnd = close + 14;
+            }
+            std::wstring block = xml.substr(pos, blockEnd - pos);
+            std::wstring id = ManifestAttr(block, L"Application", L"Id");
+            std::wstring name = ResolveIndirect(
+                ManifestAttr(block, L"VisualElements", L"DisplayName"), packageFullName);
+            if (name.empty()) name = Trim(id);
+            if (!name.empty() && !IsIndirectString(name)) {
+                bool dup = false;
+                for (auto& e : entries)
+                    if (Lower(e.name) == Lower(name)) { dup = true; break; }
+                if (!dup) {
+                    StoreAppEntry entry;
+                    entry.name = name;
+                    entry.logo = ResolveLogoPath(
+                        installDir, ManifestAttr(block, L"VisualElements", L"Square44x44Logo"));
+                    if (entry.logo.empty())
+                        entry.logo = ResolveLogoPath(
+                            installDir, ManifestAttr(block, L"VisualElements", L"Square71x71Logo"));
+                    entries.push_back(entry);
+                }
+            }
+            pos = blockEnd;
+        } else {
+            pos = after;
+        }
+    }
+    return entries;
+}
 static void EnumerateStore(std::vector<App>& out) {
     const wchar_t* sub = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, sub, 0, KEY_READ, &key) != ERROR_SUCCESS) return;
+    std::vector<App> packages;
     DWORD count = 0, maxLen = 0;
     RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, &count, &maxLen, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     for (DWORD i = 0; i < count; i++) {
@@ -532,7 +600,8 @@ static void EnumerateStore(std::vector<App>& out) {
         std::wstring identity = name.substr(0, name.find(L'_'));
         DWORD signatureKind = 0;
         bool hasSignatureKind = RegDwordOpt(subkey, L"SignatureKind", signatureKind);
-        bool skip = IsGuidName(identity) || RegDword(subkey, L"IsFramework") ||
+        bool skip = IsGuidName(identity) || IsKnownFrameworkIdentity(identity) ||
+                    RegDword(subkey, L"IsFramework") ||
                     RegDword(subkey, L"IsResourcePackage") || RegDword(subkey, L"NonRemovable") ||
                     (hasSignatureKind && signatureKind == 4);
         if (!skip) {
@@ -551,6 +620,10 @@ static void EnumerateStore(std::vector<App>& out) {
                 continue;
             }
             std::wstring xml = ManifestXml(app.installDir);
+            if (ManifestIsFramework(xml)) {
+                RegCloseKey(subkey);
+                continue;
+            }
             std::wstring identityPublisher = ManifestAttr(xml, L"Identity", L"Publisher");
             if (!hasSignatureKind && Lower(PublisherCN(identityPublisher)) == L"microsoft windows") {
                 RegCloseKey(subkey);
@@ -583,17 +656,31 @@ static void EnumerateStore(std::vector<App>& out) {
             app.regFullPath = std::wstring(L"HKEY_CURRENT_USER\\") + sub + L"\\" + name;
             if (!app.name.empty()) {
                 int existing = -1;
-                for (int j = 0; j < (int)out.size(); j++) {
-                    std::wstring other = out[j].packageFullName.substr(0, out[j].packageFullName.find(L'_'));
+                for (int j = 0; j < (int)packages.size(); j++) {
+                    std::wstring other = packages[j].packageFullName.substr(0, packages[j].packageFullName.find(L'_'));
                     if (Lower(other) == Lower(identity)) { existing = j; break; }
                 }
-                if (existing < 0) out.push_back(app);
-                else if (VersionGreater(app.version, out[existing].version)) out[existing] = app;
+                if (existing < 0) packages.push_back(app);
+                else if (VersionGreater(app.version, packages[existing].version)) packages[existing] = app;
             }
         }
         RegCloseKey(subkey);
     }
     RegCloseKey(key);
+    for (auto& pkg : packages) {
+        std::wstring xml = ManifestXml(pkg.installDir);
+        auto entries = ManifestApplications(xml, pkg.packageFullName, pkg.installDir);
+        if (entries.size() <= 1) {
+            out.push_back(pkg);
+            continue;
+        }
+        for (auto& entry : entries) {
+            App app = pkg;
+            app.name = entry.name;
+            if (!entry.logo.empty()) app.displayIcon = entry.logo;
+            out.push_back(app);
+        }
+    }
 }
 static std::wstring IconPath(const App& app, int& index) {
     index = 0;
@@ -1276,7 +1363,22 @@ static void DoUninstall(const App& app, bool modify) {
     }
     CheckLeftoversAfterUninstall(copy);
 }
-static void DoBatchUninstall(const std::vector<App>& apps) {
+static std::vector<App> DedupeStorePackages(const std::vector<App>& apps) {
+    std::vector<App> result;
+    for (auto& app : apps) {
+        bool dup = false;
+        if (app.isStore && !app.packageFullName.empty())
+            for (auto& kept : result)
+                if (kept.isStore && Lower(kept.packageFullName) == Lower(app.packageFullName)) {
+                    dup = true;
+                    break;
+                }
+        if (!dup) result.push_back(app);
+    }
+    return result;
+}
+static void DoBatchUninstall(const std::vector<App>& selected) {
+    std::vector<App> apps = DedupeStorePackages(selected);
     if (apps.empty() || g_busy) return;
     std::wstring msg = L"批量卸载选中的 " + std::to_wstring(apps.size()) + L" 个程序？\n\n";
     size_t show = apps.size() < 12 ? apps.size() : 12;
@@ -1503,7 +1605,8 @@ static void RemoveServicesInDir(const std::wstring& dir, ForceReport& rep) {
     }
     CloseServiceHandle(scm);
 }
-static void DoForce(const std::vector<App>& apps) {
+static void DoForce(const std::vector<App>& selected) {
+    std::vector<App> apps = DedupeStorePackages(selected);
     if (apps.empty()) return;
     std::wstring msg;
     std::wstring detail = L"\n\n将先结束安装目录内正在运行的进程，删除指向安装目录的开机启动项，"
@@ -2166,6 +2269,7 @@ static void ShowContextMenu(HWND hwnd, int x, int y) {
     TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, 0, hwnd, nullptr);
     DestroyMenu(menu);
 }
+static void LayoutMain();
 static void HandleCommand(int id) {
     if (g_busy && id != IDM_EXIT) return;
     std::vector<int> sel = SelectedApps();
@@ -2253,6 +2357,7 @@ static void HandleCommand(int id) {
     }
     case IDM_RESET_COLS:
         for (int i = 0; i < 5; i++) ListView_SetColumnWidth(g_list, i, DpiScale(kColWidths[i]));
+        LayoutMain();
         break;
     case IDM_OPEN_DIR:
         if (first()) {
@@ -2363,6 +2468,17 @@ static LRESULT CALLBACK SearchSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 static int BannerH() { return DpiScale(92); }
 static int ToolbarH() { return DpiScale(58); }
 static int StatusH() { return DpiScale(36); }
+static void StretchLastColumn() {
+    if (!g_list) return;
+    RECT client;
+    GetClientRect(g_list, &client);
+    int others = 0;
+    for (int i = 0; i < 4; i++) others += ListView_GetColumnWidth(g_list, i);
+    int last = client.right - others;
+    if (last < DpiScale(kColWidths[4])) last = DpiScale(kColWidths[4]);
+    if (ListView_GetColumnWidth(g_list, 4) != last)
+        ListView_SetColumnWidth(g_list, 4, last);
+}
 static void LayoutMain() {
     if (!g_hwnd || !g_list) return;
     RECT cr;
@@ -2400,6 +2516,7 @@ static void LayoutMain() {
     int listW = (g_cardRect.right - g_cardRect.left) - pad * 2;
     int listH = (g_cardRect.bottom - g_cardRect.top) - pad * 2;
     MoveWindow(g_list, g_cardRect.left + pad, g_cardRect.top + pad, listW, listH, TRUE);
+    StretchLastColumn();
     HRGN clip = CreateRoundRectRgn(0, 0, listW + 1, listH + 1, DpiScale(24), DpiScale(24));
     SetWindowRgn(g_list, clip, TRUE);
     if (g_status) MoveWindow(g_status, 0, h, w, 0, FALSE);
@@ -2580,6 +2697,7 @@ static void DrawListRow(const DRAWITEMSTRUCT* dis) {
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
     bool hover = row == g_hoverRow;
     COLORREF bg = selected ? pal.selBg : hover ? pal.hover : (row % 2) ? pal.alt : pal.list;
+    SelectClipRgn(dis->hDC, nullptr);
     HBRUSH brush = CreateSolidBrush(bg);
     FillRect(dis->hDC, &rc, brush);
     DeleteObject(brush);
