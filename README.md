@@ -1,0 +1,41 @@
+# LuckyUninstaller
+
+轻量 Windows 卸载工具，简体中文界面，单文件 exe。C++ 原生 Win32 编写，不依赖 MFC 和 .NET。
+
+无更新检查、无遥测、无多语言包。除了你主动点击「网上搜索」或项目主页，程序不会联网。
+
+## 功能
+
+- 列出桌面已安装程序：名称、大小、安装日期、发布者、版本，带图标
+- 商店应用视图，可卸载商店应用
+- 搜索过滤、点击表头排序、刷新；7 天内安装的程序绿色高亮
+- 卸载（运行程序自带卸载程序并等待完成，MSI 自动转卸载模式）
+- 修改、强制删除、批量强制删除（多选）、删除条目
+- 卸载或强制删除后扫描残留：安装目录、Program Files、ProgramData、AppData、注册表 Software 键、桌面和开始菜单快捷方式；弹窗勾选确认后才删除，扫描可停止
+- 打开安装目录、定位注册表项、网上搜索、导出 HTML 列表
+- 深色模式：跟随系统 / 浅色 / 深色
+- 管理员权限、Per-Monitor DPI、Common Controls v6
+
+## 安全说明
+
+- 残留删除前必须在弹窗中确认；高置信项默认勾选，低置信项（如仅发布者名匹配）默认不勾。
+- 受保护路径永不删除：Windows 目录、Program Files 根目录、用户目录根、AppData 根等，删除前做路径规范化校验。
+- 强制删除不运行程序自带卸载程序，可能留下服务、驱动等组件，请优先使用正常卸载。
+- 本程序未做代码签名，首次运行 Windows 可能提示未知发布者。
+
+## 构建
+
+需要 CMake 和 Visual Studio（MSVC）：
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release
+```
+
+产物为 `build\Release\LuckyUninstaller.exe`，静态链接 CRT，单文件运行。
+
+推送到 GitHub 后，Actions 会自动在 Windows 上编译并上传 artifact；推送 `v*` 标签时自动发布 Release 并附 exe。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
